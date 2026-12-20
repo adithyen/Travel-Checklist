@@ -336,7 +336,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Future<void> _showAuthDialog(BuildContext context, SyncService sync) async {
     final session = await sync.getSessionInfo();
     final urlCtrl = TextEditingController(
-      text: session.serverUrl ?? 'https://travel-checklist.vercel.app',
+      text: session.serverUrl ?? 'https://travel-checklist-livid.vercel.app',
     );
     final emailCtrl = TextEditingController();
     final passCtrl = TextEditingController();

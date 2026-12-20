@@ -1,0 +1,9 @@
+{
+  "name": "Travel Checklist",
+  "short_name": "TravelCheck",
+  "description": "Synchronized travel packing, on-the-go purchases, and return checklist manager",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090e14",
+  "theme_color": "#00a8e8"
+}

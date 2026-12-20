@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "com.adithyen.travel_checklist"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = 36
     ndkVersion = flutter.ndkVersion
 
     compileOptions {

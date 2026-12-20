@@ -201,7 +201,12 @@ void main() {
     });
 
     test('Independent checkpoints preserve history after later purchases', () async {
-      final jId = await repo.createJourney(name: 'IV', tripType: 'iv_tour', startAt: DateTime(2026, 12, 22));
+      final jId = await repo.createJourney(
+        name: 'IV',
+        tripType: 'iv_tour',
+        startAt: DateTime(2026, 12, 22),
+        autoCreateCheckpoints: false,
+      );
       final chargerId = await repo.addPackingItem(journeyId: jId, name: 'Charger', quantity: 1);
       await repo.toggleOutboundPacked(chargerId);
 
@@ -225,6 +230,19 @@ void main() {
       final cp2Verifs = await (db.select(db.checkpointVerifications)..where((t) => t.checkpointId.equals(cp2))).get();
       expect(cp2Verifs.length, 2);
       expect(cp2Verifs.every((v) => v.status == 'pending'), true);
+
+      // Insert unplanned checkpoint C2 strictly BETWEEN cp1 (0) and cp2 (1), then delete it
+      final cpMid = await repo.createCheckpoint(
+        journeyId: jId,
+        name: 'Extra Stay C2',
+        insertAtIndex: 1,
+      );
+      var ordered = await repo.watchCheckpoints(jId).first;
+      expect(ordered.map((c) => c.id).toList(), [cp1, cpMid, cp2]);
+
+      await repo.deleteCheckpoint(cpMid);
+      ordered = await repo.watchCheckpoints(jId).first;
+      expect(ordered.map((c) => c.id).toList(), [cp1, cp2]);
     });
 
     test('Journey duplication, completion check, backup & invalid import rejection', () async {

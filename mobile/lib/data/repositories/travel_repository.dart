@@ -191,6 +191,7 @@ class TravelRepository {
     bool expenseTrackingEnabled = true,
     List<String> destinations = const [],
     List<String> companions = const [],
+    bool autoCreateCheckpoints = true,
   }) async {
     final now = DateTime.now().toUtc();
     final id = _uuid.v4();
@@ -223,6 +224,46 @@ class TravelRepository {
                 journeyId: id,
                 name: dest,
                 sortOrder: Value(i),
+                createdAt: now,
+                updatedAt: now,
+              ),
+            );
+      }
+
+      if (autoCreateCheckpoints) {
+        final cleanDests = destinations.map((d) => d.trim()).where((d) => d.isNotEmpty).toList();
+        var cpIdx = 0;
+        await db.into(db.checkpoints).insert(
+              CheckpointsCompanion.insert(
+                id: _uuid.v4(),
+                journeyId: id,
+                name: 'Before leaving home',
+                location: const Value('Home'),
+                sortOrder: Value(cpIdx++),
+                createdAt: now,
+                updatedAt: now,
+              ),
+            );
+        for (final dest in cleanDests) {
+          await db.into(db.checkpoints).insert(
+                CheckpointsCompanion.insert(
+                  id: _uuid.v4(),
+                  journeyId: id,
+                  name: 'Repack: Leaving $dest',
+                  location: Value(dest),
+                  sortOrder: Value(cpIdx++),
+                  createdAt: now,
+                  updatedAt: now,
+                ),
+              );
+        }
+        await db.into(db.checkpoints).insert(
+              CheckpointsCompanion.insert(
+                id: _uuid.v4(),
+                journeyId: id,
+                name: 'After arriving home',
+                location: const Value('Home'),
+                sortOrder: Value(cpIdx++),
                 createdAt: now,
                 updatedAt: now,
               ),
@@ -1725,22 +1766,40 @@ class TravelRepository {
         .watch();
   }
 
-  /// Creates a checkpoint and snapshots current active inventory into independent
-  /// CheckpointVerifications so later purchases/consumption do NOT rewrite past checkpoints.
+  /// Creates a checkpoint (at the end or inserted at [insertAtIndex] between existing stops)
+  /// and snapshots current active inventory into independent CheckpointVerifications.
   Future<String> createCheckpoint({
     required String journeyId,
     required String name,
     String? location,
     String? notes,
     DateTime? scheduledAt,
+    int? insertAtIndex,
   }) async {
     final now = DateTime.now().toUtc();
     final id = _uuid.v4();
 
     await db.transaction(() async {
       final existing = await (db.select(db.checkpoints)
-            ..where((t) => t.journeyId.equals(journeyId) & t.deletedAt.isNull()))
+            ..where((t) => t.journeyId.equals(journeyId) & t.deletedAt.isNull())
+            ..orderBy([(t) => OrderingTerm.asc(t.sortOrder)]))
           .get();
+
+      final targetOrder = insertAtIndex != null
+          ? insertAtIndex.clamp(0, existing.length)
+          : existing.length;
+
+      // Shift subsequent checkpoints down when inserting in between
+      for (final cp in existing) {
+        if (cp.sortOrder >= targetOrder) {
+          await (db.update(db.checkpoints)..where((t) => t.id.equals(cp.id))).write(
+            CheckpointsCompanion(
+              sortOrder: Value(cp.sortOrder + 1),
+              updatedAt: Value(now),
+            ),
+          );
+        }
+      }
 
       final items = await (db.select(db.journeyItems)
             ..where((t) => t.journeyId.equals(journeyId) & t.deletedAt.isNull()))
@@ -1762,7 +1821,7 @@ class TravelRepository {
               totalExpectedItemsSnapshot: Value(activeItems.length),
               verifiedItemsSnapshot: const Value(0),
               missingItemsSnapshot: const Value(0),
-              sortOrder: Value(existing.length),
+              sortOrder: Value(targetOrder),
               createdAt: now,
               updatedAt: now,
             ),
@@ -1789,7 +1848,64 @@ class TravelRepository {
     return id;
   }
 
-  /// Refreshes pending items in an uncompleted checkpoint if new items were acquired before verifying it.
+  Future<void> deleteCheckpoint(String checkpointId) async {
+    final cp = await (db.select(db.checkpoints)..where((t) => t.id.equals(checkpointId))).getSingleOrNull();
+    if (cp == null) return;
+    final now = DateTime.now().toUtc();
+    await db.transaction(() async {
+      await (db.update(db.checkpoints)..where((t) => t.id.equals(checkpointId))).write(
+        CheckpointsCompanion(deletedAt: Value(now), updatedAt: Value(now)),
+      );
+      final remaining = await (db.select(db.checkpoints)
+            ..where((t) => t.journeyId.equals(cp.journeyId) & t.deletedAt.isNull())
+            ..orderBy([(t) => OrderingTerm.asc(t.sortOrder)]))
+          .get();
+      for (var i = 0; i < remaining.length; i++) {
+        await (db.update(db.checkpoints)..where((t) => t.id.equals(remaining[i].id))).write(
+          CheckpointsCompanion(sortOrder: Value(i), updatedAt: Value(now)),
+        );
+      }
+    });
+  }
+
+  Future<void> moveCheckpoint(String checkpointId, int direction) async {
+    final cp = await (db.select(db.checkpoints)..where((t) => t.id.equals(checkpointId))).getSingleOrNull();
+    if (cp == null) return;
+    final list = await (db.select(db.checkpoints)
+          ..where((t) => t.journeyId.equals(cp.journeyId) & t.deletedAt.isNull())
+          ..orderBy([(t) => OrderingTerm.asc(t.sortOrder)]))
+        .get();
+    final idx = list.indexWhere((c) => c.id == checkpointId);
+    final swapIdx = idx + direction;
+    if (idx < 0 || swapIdx < 0 || swapIdx >= list.length) return;
+    final now = DateTime.now().toUtc();
+    await db.transaction(() async {
+      await (db.update(db.checkpoints)..where((t) => t.id.equals(list[idx].id))).write(
+        CheckpointsCompanion(sortOrder: Value(swapIdx), updatedAt: Value(now)),
+      );
+      await (db.update(db.checkpoints)..where((t) => t.id.equals(list[swapIdx].id))).write(
+        CheckpointsCompanion(sortOrder: Value(idx), updatedAt: Value(now)),
+      );
+    });
+  }
+
+  Future<void> verifyAllRemainingAtCheckpoint(String checkpointId) async {
+    final cp = await (db.select(db.checkpoints)..where((t) => t.id.equals(checkpointId))).getSingleOrNull();
+    if (cp == null || cp.completedAt != null) return;
+    final pending = await (db.select(db.checkpointVerifications)
+          ..where((t) =>
+              t.checkpointId.equals(checkpointId) &
+              t.status.equals('pending') &
+              t.deletedAt.isNull()))
+        .get();
+    for (final v in pending) {
+      await setCheckpointVerificationStatus(verificationId: v.id, status: 'verified');
+    }
+  }
+
+  /// Refreshes pending items in an uncompleted checkpoint so items packed from A
+  /// and items purchased up to this stop appear automatically, while consumed/disposed
+  /// items are cleared—without touching completed historical checkpoints.
   Future<void> syncPendingCheckpointItems(String checkpointId) async {
     final cp = await (db.select(db.checkpoints)..where((t) => t.id.equals(checkpointId))).getSingleOrNull();
     if (cp == null || cp.completedAt != null) return;
@@ -1798,16 +1914,25 @@ class TravelRepository {
     final existingVerifs = await (db.select(db.checkpointVerifications)
           ..where((t) => t.checkpointId.equals(checkpointId) & t.deletedAt.isNull()))
         .get();
-    final existingItemIds = existingVerifs.map((v) => v.journeyItemId).toSet();
+    final verifByItem = {for (final v in existingVerifs) v.journeyItemId: v};
 
     final items = await (db.select(db.journeyItems)
           ..where((t) => t.journeyId.equals(cp.journeyId) & t.deletedAt.isNull()))
         .get();
+    final activeById = <String, JourneyItem>{};
+    for (final item in items) {
+      if (item.quantities.availableActiveQty > 1e-6) {
+        activeById[item.id] = item;
+      }
+    }
 
     await db.transaction(() async {
-      for (final item in items) {
+      // Add newly packed / newly purchased items
+      for (final entry in activeById.entries) {
+        final item = entry.value;
         final avail = item.quantities.availableActiveQty;
-        if (avail > 1e-6 && !existingItemIds.contains(item.id)) {
+        final existing = verifByItem[item.id];
+        if (existing == null) {
           await db.into(db.checkpointVerifications).insert(
                 CheckpointVerificationsCompanion.insert(
                   id: _uuid.v4(),
@@ -1820,8 +1945,36 @@ class TravelRepository {
                   updatedAt: now,
                 ),
               );
+        } else if ((existing.expectedQtySnapshot - avail).abs() > 1e-6) {
+          await (db.update(db.checkpointVerifications)..where((t) => t.id.equals(existing.id))).write(
+            CheckpointVerificationsCompanion(
+              expectedQtySnapshot: Value(avail),
+              updatedAt: Value(now),
+            ),
+          );
         }
       }
+
+      // Soft-remove depleted/consumed/deleted items from pending checkpoints
+      for (final existing in existingVerifs) {
+        if (!activeById.containsKey(existing.journeyItemId)) {
+          await (db.update(db.checkpointVerifications)..where((t) => t.id.equals(existing.id))).write(
+            CheckpointVerificationsCompanion(deletedAt: Value(now), updatedAt: Value(now)),
+          );
+        }
+      }
+
+      final updatedList = await (db.select(db.checkpointVerifications)
+            ..where((t) => t.checkpointId.equals(checkpointId) & t.deletedAt.isNull()))
+          .get();
+      await (db.update(db.checkpoints)..where((t) => t.id.equals(checkpointId))).write(
+        CheckpointsCompanion(
+          totalExpectedItemsSnapshot: Value(updatedList.length),
+          verifiedItemsSnapshot: Value(updatedList.where((v) => v.status == 'verified').length),
+          missingItemsSnapshot: Value(updatedList.where((v) => v.status == 'missing').length),
+          updatedAt: Value(now),
+        ),
+      );
     });
   }
 

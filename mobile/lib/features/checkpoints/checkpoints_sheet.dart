@@ -17,7 +17,7 @@ class CheckpointsScreen extends ConsumerWidget {
     final repo = ref.read(travelRepositoryProvider);
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Travel Checkpoints')),
+      appBar: AppBar(title: const Text('Repack Checkpoints')),
       body: StreamBuilder<List<Checkpoint>>(
         stream: repo.watchCheckpoints(journeyId),
         builder: (context, snap) {
@@ -34,13 +34,13 @@ class CheckpointsScreen extends ConsumerWidget {
                     const Text('No checkpoints yet', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
                     const SizedBox(height: 6),
                     const Text(
-                      'Verify belongings independently before leaving home, checking out of hotels, or boarding trains.',
+                      'Add hotel checkout or transit stops so every move checks items packed from home plus items purchased up to that stop.',
                       textAlign: TextAlign.center,
                       style: TextStyle(color: AppColors.slate),
                     ),
                     const SizedBox(height: 16),
                     FilledButton.icon(
-                      onPressed: () => _createCheckpointDialog(context, repo),
+                      onPressed: () => _createCheckpointDialog(context, repo, cps),
                       icon: const Icon(Icons.add_rounded),
                       label: const Text('Create Checkpoint'),
                     ),
@@ -50,10 +50,9 @@ class CheckpointsScreen extends ConsumerWidget {
             );
           }
 
-          return ListView.separated(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 88),
+          return ListView.builder(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
             itemCount: cps.length,
-            separatorBuilder: (context, index) => const SizedBox(height: 10),
             itemBuilder: (context, idx) {
               final cp = cps[idx];
               final total = cp.totalExpectedItemsSnapshot ?? 0;
@@ -62,58 +61,131 @@ class CheckpointsScreen extends ConsumerWidget {
               final isCompleted = cp.completedAt != null;
               final pct = total == 0 ? 0 : ((verified / total) * 100).round();
 
-              return Card(
-                child: ListTile(
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                  leading: Icon(
-                    isCompleted ? Icons.verified_rounded : Icons.pending_actions_rounded,
-                    color: isCompleted ? AppColors.emerald : AppColors.cyan,
-                  ),
-                  title: Text(cp.name, style: const TextStyle(fontWeight: FontWeight.w700)),
-                  subtitle: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      if (cp.location != null && cp.location!.isNotEmpty) Text(cp.location!),
-                      Text(
-                        '$verified/$total verified ($pct%)${missing > 0 ? ' · $missing missing' : ''}${isCompleted ? ' · Completed ${DateFormat('d MMM HH:mm').format(cp.completedAt!.toLocal())}' : ''}',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: missing > 0 ? AppColors.crimson : AppColors.slate,
+              return Column(
+                children: [
+                  Card(
+                    child: ListTile(
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                      leading: CircleAvatar(
+                        radius: 18,
+                        backgroundColor: (isCompleted ? AppColors.emerald : AppColors.cyan).withValues(alpha: 0.16),
+                        child: isCompleted
+                            ? const Icon(Icons.verified_rounded, color: AppColors.emerald, size: 18)
+                            : Text(
+                                '${idx + 1}',
+                                style: AppTheme.tabularNumberStyle.copyWith(color: AppColors.cyan, fontSize: 13),
+                              ),
+                      ),
+                      title: Text(cp.name, style: const TextStyle(fontWeight: FontWeight.w700)),
+                      subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (cp.location != null && cp.location!.isNotEmpty) Text(cp.location!),
+                          Text(
+                            '$verified/$total verified ($pct%)${missing > 0 ? ' · $missing missing' : ''}${isCompleted ? ' · Completed ${DateFormat('d MMM HH:mm').format(cp.completedAt!.toLocal())}' : ' · Tap to repack'}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: missing > 0 ? AppColors.crimson : AppColors.slate,
+                            ),
+                          ),
+                        ],
+                      ),
+                      trailing: PopupMenuButton<String>(
+                        onSelected: (action) async {
+                          if (action == 'insert_after') {
+                            await _createCheckpointDialog(context, repo, cps, insertAtIndex: idx + 1);
+                          } else if (action == 'move_up') {
+                            await repo.moveCheckpoint(cp.id, -1);
+                          } else if (action == 'move_down') {
+                            await repo.moveCheckpoint(cp.id, 1);
+                          } else if (action == 'delete') {
+                            final confirm = await showDialog<bool>(
+                              context: context,
+                              builder: (ctx) => AlertDialog(
+                                title: const Text('Remove Checkpoint?'),
+                                content: Text('Remove "${cp.name}" from this journey?'),
+                                actions: [
+                                  TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+                                  FilledButton(
+                                    style: FilledButton.styleFrom(backgroundColor: AppColors.crimson),
+                                    onPressed: () => Navigator.pop(ctx, true),
+                                    child: const Text('Remove'),
+                                  ),
+                                ],
+                              ),
+                            );
+                            if (confirm == true) await repo.deleteCheckpoint(cp.id);
+                          }
+                        },
+                        itemBuilder: (_) => [
+                          const PopupMenuItem(value: 'insert_after', child: Text('Insert stop after this')),
+                          if (idx > 0) const PopupMenuItem(value: 'move_up', child: Text('Move up')),
+                          if (idx < cps.length - 1) const PopupMenuItem(value: 'move_down', child: Text('Move down')),
+                          const PopupMenuDivider(),
+                          const PopupMenuItem(value: 'delete', child: Text('Remove checkpoint')),
+                        ],
+                      ),
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => CheckpointVerifyScreen(checkpoint: cp),
                         ),
                       ),
-                    ],
-                  ),
-                  trailing: const Icon(Icons.chevron_right_rounded),
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => CheckpointVerifyScreen(checkpoint: cp),
                     ),
                   ),
-                ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Center(
+                      child: TextButton.icon(
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          foregroundColor: AppColors.slate,
+                        ),
+                        onPressed: () => _createCheckpointDialog(context, repo, cps, insertAtIndex: idx + 1),
+                        icon: const Icon(Icons.add_circle_outline_rounded, size: 15),
+                        label: Text(
+                          idx < cps.length - 1 ? 'Insert stop between #${idx + 1} and #${idx + 2}' : 'Add next stop',
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               );
             },
           );
         },
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => _createCheckpointDialog(context, repo),
-        icon: const Icon(Icons.add_location_alt_outlined),
-        label: const Text('Add Checkpoint'),
+      floatingActionButton: StreamBuilder<List<Checkpoint>>(
+        stream: repo.watchCheckpoints(journeyId),
+        builder: (context, snap) {
+          final cps = snap.data ?? const <Checkpoint>[];
+          return FloatingActionButton.extended(
+            onPressed: () => _createCheckpointDialog(context, repo, cps),
+            icon: const Icon(Icons.add_location_alt_outlined),
+            label: const Text('Add Checkpoint'),
+          );
+        },
       ),
     );
   }
 
-  Future<void> _createCheckpointDialog(BuildContext context, dynamic repo) async {
+  Future<void> _createCheckpointDialog(
+    BuildContext context,
+    dynamic repo,
+    List<Checkpoint> existing, {
+    int? insertAtIndex,
+  }) async {
     final nameCtrl = TextEditingController();
     final locCtrl = TextEditingController();
-    var preset = AppConstants.checkpointPresets.first;
+    var preset = AppConstants.checkpointPresets[2]; // Before checking out of hotel
+    var targetIdx = insertAtIndex ?? existing.length;
 
     final ok = await showDialog<bool>(
       context: context,
       builder: (_) => StatefulBuilder(
         builder: (ctx, setS) => AlertDialog(
-          title: const Text('New Verification Checkpoint'),
+          title: Text(insertAtIndex != null ? 'Insert Stop In Between' : 'New Repack Checkpoint'),
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -139,20 +211,37 @@ class CheckpointsScreen extends ConsumerWidget {
                   controller: nameCtrl,
                   decoration: InputDecoration(
                     labelText: 'Checkpoint name',
-                    hintText: preset,
+                    hintText: 'e.g., Repack: Extra stop C2',
                   ),
                 ),
                 const SizedBox(height: 10),
                 TextField(
                   controller: locCtrl,
-                  decoration: const InputDecoration(labelText: 'Hotel / Station / Location (optional)'),
+                  decoration: const InputDecoration(labelText: 'Hotel / Stay / Location (optional)'),
                 ),
+                if (existing.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<int>(
+                    initialValue: targetIdx,
+                    isExpanded: true,
+                    decoration: const InputDecoration(labelText: 'Position in itinerary'),
+                    items: [
+                      const DropdownMenuItem(value: 0, child: Text('At the very start (before #1)')),
+                      for (var i = 0; i < existing.length; i++)
+                        DropdownMenuItem(
+                          value: i + 1,
+                          child: Text('After #${i + 1}: ${existing[i].name}'),
+                        ),
+                    ],
+                    onChanged: (v) => setS(() => targetIdx = v ?? existing.length),
+                  ),
+                ],
               ],
             ),
           ),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Create')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Add Stop')),
           ],
         ),
       ),
@@ -163,37 +252,55 @@ class CheckpointsScreen extends ConsumerWidget {
         journeyId: journeyId,
         name: nameCtrl.text.trim().isEmpty ? preset : nameCtrl.text.trim(),
         location: locCtrl.text,
+        insertAtIndex: targetIdx,
       );
     }
   }
 }
 
-class CheckpointVerifyScreen extends ConsumerWidget {
+class CheckpointVerifyScreen extends ConsumerStatefulWidget {
   const CheckpointVerifyScreen({super.key, required this.checkpoint});
   final Checkpoint checkpoint;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<CheckpointVerifyScreen> createState() => _CheckpointVerifyScreenState();
+}
+
+class _CheckpointVerifyScreenState extends ConsumerState<CheckpointVerifyScreen> {
+  @override
+  void initState() {
+    super.initState();
+    // Auto-sync items packed from home + purchased up to this stop when opening an active checkpoint
+    if (widget.checkpoint.completedAt == null) {
+      Future.microtask(
+        () => ref.read(travelRepositoryProvider).syncPendingCheckpointItems(widget.checkpoint.id),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final repo = ref.read(travelRepositoryProvider);
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(checkpoint.name),
+        title: Text(widget.checkpoint.name),
         actions: [
-          if (checkpoint.completedAt == null)
+          if (widget.checkpoint.completedAt == null)
             IconButton(
-              tooltip: 'Refresh with newly acquired items',
+              tooltip: 'Refresh with latest items',
               icon: const Icon(Icons.sync_rounded),
-              onPressed: () => repo.syncPendingCheckpointItems(checkpoint.id),
+              onPressed: () => repo.syncPendingCheckpointItems(widget.checkpoint.id),
             ),
         ],
       ),
       body: StreamBuilder<List<CheckpointVerification>>(
-        stream: repo.watchCheckpointVerifications(checkpoint.id),
+        stream: repo.watchCheckpointVerifications(widget.checkpoint.id),
         builder: (context, snap) {
           final verifs = snap.data ?? const <CheckpointVerification>[];
           final verifiedCount = verifs.where((v) => v.status == 'verified').length;
           final missingCount = verifs.where((v) => v.status == 'missing').length;
+          final pendingCount = verifs.where((v) => v.status == 'pending').length;
 
           return Column(
             children: [
@@ -202,37 +309,57 @@ class CheckpointVerifyScreen extends ConsumerWidget {
                 child: Card(
                   child: Padding(
                     padding: const EdgeInsets.all(14),
-                    child: Row(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                '$verifiedCount / ${verifs.length} verified',
-                                style: AppTheme.tabularNumberStyle.copyWith(fontSize: 18),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '$verifiedCount / ${verifs.length} verified',
+                                    style: AppTheme.tabularNumberStyle.copyWith(fontSize: 18),
+                                  ),
+                                  if (missingCount > 0)
+                                    Text(
+                                      '$missingCount marked missing',
+                                      style: const TextStyle(color: AppColors.crimson, fontWeight: FontWeight.w600),
+                                    ),
+                                  Text(
+                                    widget.checkpoint.completedAt != null
+                                        ? 'Completed — historical snapshot preserved'
+                                        : 'Includes items packed from home + acquired up to this stop',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: widget.checkpoint.completedAt != null ? AppColors.emerald : AppColors.slate,
+                                    ),
+                                  ),
+                                ],
                               ),
-                              if (missingCount > 0)
-                                Text(
-                                  '$missingCount marked missing',
-                                  style: const TextStyle(color: AppColors.crimson, fontWeight: FontWeight.w600),
-                                ),
-                              if (checkpoint.completedAt != null)
-                                const Text(
-                                  'Completed — historical snapshot preserved',
-                                  style: TextStyle(fontSize: 12, color: AppColors.emerald),
-                                ),
-                            ],
-                          ),
+                            ),
+                            if (widget.checkpoint.completedAt == null)
+                              FilledButton(
+                                onPressed: () async {
+                                  await repo.completeCheckpoint(widget.checkpoint.id);
+                                  if (context.mounted) Navigator.pop(context);
+                                },
+                                child: const Text('Complete'),
+                              ),
+                          ],
                         ),
-                        if (checkpoint.completedAt == null)
-                          FilledButton(
-                            onPressed: () async {
-                              await repo.completeCheckpoint(checkpoint.id);
-                              if (context.mounted) Navigator.pop(context);
-                            },
-                            child: const Text('Complete'),
+                        if (widget.checkpoint.completedAt == null && pendingCount > 0) ...[
+                          const SizedBox(height: 10),
+                          SizedBox(
+                            width: double.infinity,
+                            child: OutlinedButton.icon(
+                              onPressed: () => repo.verifyAllRemainingAtCheckpoint(widget.checkpoint.id),
+                              icon: const Icon(Icons.done_all_rounded, size: 18),
+                              label: Text('Verify All Remaining ($pendingCount)'),
+                            ),
                           ),
+                        ],
                       ],
                     ),
                   ),
@@ -240,7 +367,16 @@ class CheckpointVerifyScreen extends ConsumerWidget {
               ),
               Expanded(
                 child: verifs.isEmpty
-                    ? const Center(child: Text('No active items to verify at this checkpoint.'))
+                    ? const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Text(
+                            'No active items yet. Pack items from home or record purchases on the go, and they will appear here automatically.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: AppColors.slate),
+                          ),
+                        ),
+                      )
                     : ListView.separated(
                         padding: const EdgeInsets.fromLTRB(16, 0, 16, 32),
                         itemCount: verifs.length,
@@ -258,7 +394,7 @@ class CheckpointVerifyScreen extends ConsumerWidget {
                                   ButtonSegment(value: 'pending', icon: Icon(Icons.remove_rounded, size: 16)),
                                 ],
                                 selected: {v.status},
-                                onSelectionChanged: checkpoint.completedAt != null
+                                onSelectionChanged: widget.checkpoint.completedAt != null
                                     ? null
                                     : (sel) => repo.setCheckpointVerificationStatus(
                                           verificationId: v.id,

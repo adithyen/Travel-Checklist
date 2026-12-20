@@ -1333,11 +1333,12 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
       {showNewTrip && (
         <NewJourneyModal
           onClose={() => setShowNewTrip(false)}
-          onCreated={async (newJ) => {
+          onCreated={async (newJ, initialCheckpoints) => {
             setShowNewTrip(false);
             await persistEncryptedSnapshot({
               ...snapshot,
               journeys: [newJ, ...snapshot.journeys],
+              checkpoints: [...snapshot.checkpoints, ...initialCheckpoints],
             });
             setSelectedJourneyId(newJ.id);
           }}
@@ -1520,9 +1521,9 @@ function SecondaryModulePanel({
 
       {panel === 'checkpoints' && (
         <>
-          <h3 className="font-bold text-sm">Multi-Destination Checkpoints</h3>
+          <h3 className="font-bold text-sm">Repack Checkpoints (Insert, Reorder & Remove Stops)</h3>
           <div className="flex flex-wrap gap-2">
-            <input value={textA} onChange={(e) => setTextA(e.target.value)} placeholder="e.g., Checking out of Delhi hotel" className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs" />
+            <input value={textA} onChange={(e) => setTextA(e.target.value)} placeholder="e.g., Repack: Leaving Hotel C" className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs" />
             <button
               onClick={() => {
                 if (!textA.trim()) return;
@@ -1545,38 +1546,184 @@ function SecondaryModulePanel({
               }}
               className="rounded-xl bg-sky-500 text-slate-950 font-semibold px-3 py-1.5 text-xs"
             >
-              Create Checkpoint
+              Add Stop at End
             </button>
           </div>
-          {checkpoints.map((cp) => {
+          {checkpoints.map((cp, cpIdx) => {
             const verifs = snapshot.checkpointVerifications.filter((v) => v.checkpointId === cp.id);
+            const activeItems = snapshot.journeyItems.filter((i) => i.journeyId === journey.id && computeInventory(i).availableActiveQty > 1e-6);
             return (
-              <div key={cp.id} className="rounded-xl border border-[var(--border-subtle)] p-3 space-y-2">
-                <div className="flex justify-between text-xs font-bold">
-                  <span>{cp.name}</span>
-                  <span>{verifs.filter((v) => v.status === 'verified').length}/{verifs.length} verified</span>
-                </div>
-                {verifs.map((v) => (
-                  <div key={v.id} className="flex justify-between text-xs">
-                    <span>{v.itemNameSnapshot} ({formatQty(v.expectedQtySnapshot)})</span>
-                    <div className="flex gap-1">
-                      {(['verified', 'missing', 'pending'] as const).map((st) => (
+              <div key={cp.id} className="space-y-2">
+                <div className="rounded-xl border border-[var(--border-subtle)] p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
+                    <span>#{cpIdx + 1} · {cp.name}</span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[var(--text-muted)] font-normal">
+                        {verifs.filter((v) => v.status === 'verified').length}/{verifs.length} verified
+                      </span>
+                      {!cp.completedAt && (
+                        <>
+                          <button
+                            onClick={() => {
+                              // Sync items packed from A + purchased up to this stop
+                              const existingByItem = new Map(verifs.map((v) => [v.journeyItemId, v]));
+                              const nextVerifsForCp: VerificationRow[] = activeItems.map((it) => {
+                                const avail = computeInventory(it).availableActiveQty;
+                                const old = existingByItem.get(it.id);
+                                return old
+                                  ? { ...old, expectedQtySnapshot: avail }
+                                  : { id: crypto.randomUUID(), checkpointId: cp.id, journeyItemId: it.id, itemNameSnapshot: it.name, expectedQtySnapshot: avail, status: 'pending' };
+                              });
+                              onSave({
+                                ...snapshot,
+                                checkpointVerifications: [
+                                  ...snapshot.checkpointVerifications.filter((v) => v.checkpointId !== cp.id),
+                                  ...nextVerifsForCp,
+                                ],
+                              });
+                            }}
+                            className="px-2 py-0.5 rounded border border-[var(--border-subtle)] text-[11px] font-semibold hover:border-sky-500"
+                          >
+                            Sync Items
+                          </button>
+                          <button
+                            onClick={() =>
+                              onSave({
+                                ...snapshot,
+                                checkpointVerifications: snapshot.checkpointVerifications.map((v) =>
+                                  v.checkpointId === cp.id && v.status === 'pending' ? { ...v, status: 'verified' } : v,
+                                ),
+                              })
+                            }
+                            className="px-2 py-0.5 rounded border border-emerald-500/40 text-emerald-400 text-[11px] font-semibold"
+                          >
+                            Verify All
+                          </button>
+                          <button
+                            onClick={() =>
+                              onSave({
+                                ...snapshot,
+                                checkpoints: snapshot.checkpoints.map((c) =>
+                                  c.id === cp.id ? { ...c, completedAt: new Date().toISOString() } : c,
+                                ),
+                              })
+                            }
+                            className="px-2 py-0.5 rounded bg-sky-500 text-slate-950 text-[11px] font-semibold"
+                          >
+                            Complete
+                          </button>
+                        </>
+                      )}
+                      {cpIdx > 0 && (
                         <button
-                          key={st}
-                          onClick={() =>
-                            onSave({
-                              ...snapshot,
-                              checkpointVerifications: snapshot.checkpointVerifications.map((x) => (x.id === v.id ? { ...x, status: st } : x)),
-                            })
-                          }
-                          className={`px-2 py-0.5 rounded border text-[11px] ${v.status === st ? 'border-sky-500 bg-sky-500/20 text-sky-400 font-bold' : 'border-[var(--border-subtle)]'}`}
+                          onClick={() => {
+                            const prev = checkpoints[cpIdx - 1];
+                            const allCps = [...snapshot.checkpoints];
+                            const i1 = allCps.findIndex((c) => c.id === prev.id);
+                            const i2 = allCps.findIndex((c) => c.id === cp.id);
+                            [allCps[i1], allCps[i2]] = [allCps[i2], allCps[i1]];
+                            onSave({ ...snapshot, checkpoints: allCps });
+                          }}
+                          className="px-1.5 py-0.5 rounded border border-[var(--border-subtle)] text-[11px]"
+                          title="Move up"
                         >
-                          {st}
+                          ↑
                         </button>
-                      ))}
+                      )}
+                      {cpIdx < checkpoints.length - 1 && (
+                        <button
+                          onClick={() => {
+                            const next = checkpoints[cpIdx + 1];
+                            const allCps = [...snapshot.checkpoints];
+                            const i1 = allCps.findIndex((c) => c.id === cp.id);
+                            const i2 = allCps.findIndex((c) => c.id === next.id);
+                            [allCps[i1], allCps[i2]] = [allCps[i2], allCps[i1]];
+                            onSave({ ...snapshot, checkpoints: allCps });
+                          }}
+                          className="px-1.5 py-0.5 rounded border border-[var(--border-subtle)] text-[11px]"
+                          title="Move down"
+                        >
+                          ↓
+                        </button>
+                      )}
+                      <button
+                        onClick={() =>
+                          onSave({
+                            ...snapshot,
+                            checkpoints: snapshot.checkpoints.filter((c) => c.id !== cp.id),
+                            checkpointVerifications: snapshot.checkpointVerifications.filter((v) => v.checkpointId !== cp.id),
+                          })
+                        }
+                        className="px-1.5 py-0.5 rounded border border-red-500/40 text-red-400 text-[11px]"
+                        title="Remove checkpoint"
+                      >
+                        Remove
+                      </button>
                     </div>
                   </div>
-                ))}
+                  {verifs.map((v) => (
+                    <div key={v.id} className="flex justify-between text-xs">
+                      <span>{v.itemNameSnapshot} ({formatQty(v.expectedQtySnapshot)})</span>
+                      <div className="flex gap-1">
+                        {(['verified', 'missing', 'pending'] as const).map((st) => (
+                          <button
+                            key={st}
+                            disabled={Boolean(cp.completedAt)}
+                            onClick={() =>
+                              onSave({
+                                ...snapshot,
+                                checkpointVerifications: snapshot.checkpointVerifications.map((x) => (x.id === v.id ? { ...x, status: st } : x)),
+                              })
+                            }
+                            className={`px-2 py-0.5 rounded border text-[11px] ${v.status === st ? 'border-sky-500 bg-sky-500/20 text-sky-400 font-bold' : 'border-[var(--border-subtle)]'}`}
+                          >
+                            {st}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex justify-center">
+                  <button
+                    onClick={() => {
+                      const stopName = window.prompt(
+                        cpIdx < checkpoints.length - 1
+                          ? `Insert checkpoint between #${cpIdx + 1} (${cp.name}) and #${cpIdx + 2}:`
+                          : `Add stop after #${cpIdx + 1} (${cp.name}):`,
+                        `Repack: Stop ${cpIdx + 1}.5`,
+                      );
+                      if (!stopName?.trim()) return;
+                      const cpId = crypto.randomUUID();
+                      const verifsForNew: VerificationRow[] = activeItems.map((it) => ({
+                        id: crypto.randomUUID(),
+                        checkpointId: cpId,
+                        journeyItemId: it.id,
+                        itemNameSnapshot: it.name,
+                        expectedQtySnapshot: computeInventory(it).availableActiveQty,
+                        status: 'pending',
+                      }));
+                      const allCps = [...snapshot.checkpoints];
+                      const insertGlobalIdx = allCps.findIndex((c) => c.id === cp.id) + 1;
+                      allCps.splice(insertGlobalIdx, 0, {
+                        id: cpId,
+                        journeyId: journey.id,
+                        name: stopName.trim(),
+                        totalExpectedItemsSnapshot: verifsForNew.length,
+                        verifiedItemsSnapshot: 0,
+                        missingItemsSnapshot: 0,
+                      });
+                      onSave({
+                        ...snapshot,
+                        checkpoints: allCps,
+                        checkpointVerifications: [...snapshot.checkpointVerifications, ...verifsForNew],
+                      });
+                    }}
+                    className="text-[11px] text-[var(--text-muted)] hover:text-sky-400 font-semibold py-0.5"
+                  >
+                    + Insert stop {cpIdx < checkpoints.length - 1 ? `between #${cpIdx + 1} & #${cpIdx + 2}` : 'here'}
+                  </button>
+                </div>
               </div>
             );
           })}
@@ -1819,9 +1966,11 @@ function ItemLifecycleModal({
   );
 }
 
-function NewJourneyModal({ onClose, onCreated }: { onClose: () => void; onCreated: (j: JourneyRow) => Promise<void> }) {
+function NewJourneyModal({ onClose, onCreated }: { onClose: () => void; onCreated: (j: JourneyRow, initialCheckpoints: CheckpointRow[]) => Promise<void> }) {
   const [name, setName] = useState('');
   const [tripType, setTripType] = useState('iv_tour');
+  const [destinations, setDestinations] = useState('');
+  const [autoCheckpoints, setAutoCheckpoints] = useState(true);
   const [startAt, setStartAt] = useState(new Date().toISOString().slice(0, 10));
   const [returnAt, setReturnAt] = useState('');
 
@@ -1832,18 +1981,54 @@ function NewJourneyModal({ onClose, onCreated }: { onClose: () => void; onCreate
           e.preventDefault();
           if (!name.trim()) return;
           const now = new Date().toISOString();
-          onCreated({
-            id: crypto.randomUUID(),
-            name: name.trim(),
-            tripType,
-            status: 'upcoming',
-            startAt: new Date(startAt).toISOString(),
-            expectedReturnAt: returnAt ? new Date(returnAt).toISOString() : null,
-            currency: 'INR',
-            expenseTrackingEnabled: true,
-            createdAt: now,
-            updatedAt: now,
-          });
+          const journeyId = crypto.randomUUID();
+          const stops = destinations
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const initialCheckpoints: CheckpointRow[] = autoCheckpoints
+            ? [
+                {
+                  id: crypto.randomUUID(),
+                  journeyId,
+                  name: 'Before leaving home',
+                  totalExpectedItemsSnapshot: 0,
+                  verifiedItemsSnapshot: 0,
+                  missingItemsSnapshot: 0,
+                },
+                ...stops.map((stop) => ({
+                  id: crypto.randomUUID(),
+                  journeyId,
+                  name: `Repack: Leaving ${stop}`,
+                  totalExpectedItemsSnapshot: 0,
+                  verifiedItemsSnapshot: 0,
+                  missingItemsSnapshot: 0,
+                })),
+                {
+                  id: crypto.randomUUID(),
+                  journeyId,
+                  name: 'After arriving home',
+                  totalExpectedItemsSnapshot: 0,
+                  verifiedItemsSnapshot: 0,
+                  missingItemsSnapshot: 0,
+                },
+              ]
+            : [];
+          onCreated(
+            {
+              id: journeyId,
+              name: name.trim(),
+              tripType,
+              status: 'upcoming',
+              startAt: new Date(startAt).toISOString(),
+              expectedReturnAt: returnAt ? new Date(returnAt).toISOString() : null,
+              currency: 'INR',
+              expenseTrackingEnabled: true,
+              createdAt: now,
+              updatedAt: now,
+            },
+            initialCheckpoints,
+          );
         }}
         className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3"
       >
@@ -1852,6 +2037,16 @@ function NewJourneyModal({ onClose, onCreated }: { onClose: () => void; onCreate
         <select value={tripType} onChange={(e) => setTripType(e.target.value)} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-sm">
           {TRIP_TYPES.map((t) => <option key={t.key} value={t.key}>{t.label}</option>)}
         </select>
+        <input
+          value={destinations}
+          onChange={(e) => setDestinations(e.target.value)}
+          placeholder="Hotels / stops (comma-separated, e.g. Hotel B, Resort C, Camp D)"
+          className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs"
+        />
+        <label className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
+          <input type="checkbox" checked={autoCheckpoints} onChange={(e) => setAutoCheckpoints(e.target.checked)} />
+          Auto-create repack checkpoints for home &amp; each hotel/stop
+        </label>
         <div className="grid grid-cols-2 gap-2">
           <input type="date" value={startAt} onChange={(e) => setStartAt(e.target.value)} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs" />
           <input type="date" value={returnAt} onChange={(e) => setReturnAt(e.target.value)} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs" />

@@ -1,7 +1,7 @@
 name: travel_checklist
 description: "Repack — Offline-first & Zero-Knowledge E2EE travel checklist and belongings lifecycle manager."
 publish_to: 'none'
-version: 1.0.1+2
+version: 1.0.2+3
 
 environment:
   sdk: ^3.12.0

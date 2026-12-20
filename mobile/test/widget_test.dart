@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:travel_checklist/core/parsers/bulk_item_parser.dart';
+import 'package:travel_checklist/core/security/e2ee_service.dart';
 import 'package:travel_checklist/core/smart/smart_packing_rules.dart';
 import 'package:travel_checklist/data/backup/backup_service.dart';
 import 'package:travel_checklist/data/local/database.dart';
@@ -281,6 +282,24 @@ void main() {
       );
       expect(suggestions.any((s) => s.name.contains('College ID')), true);
       expect(suggestions.any((s) => s.name == 'Power Bank'), false);
+    });
+
+    test('Zero-Knowledge E2EE encrypts/decrypts and rejects wrong passphrase', () async {
+      final salt = E2eeService.generateSaltBase64();
+      final key = await E2eeService.deriveMasterKey(passphrase: 'pass-123456', saltBase64: salt);
+      final verifier = await E2eeService.createKeyVerifier(key);
+      expect(await E2eeService.verifyKeyAgainstVerifier(key: key, verifierJson: verifier), true);
+
+      const secret = '{"journeys":[{"name":"Secret Trip"}]}';
+      final box = await E2eeService.encryptString(plaintext: secret, key: key);
+      expect(box.ciphertext.contains('Secret Trip'), false);
+      expect(
+        await E2eeService.decryptString(ivBase64: box.iv, ciphertextBase64: box.ciphertext, key: key),
+        secret,
+      );
+
+      final wrongKey = await E2eeService.deriveMasterKey(passphrase: 'wrong-pass', saltBase64: salt);
+      expect(await E2eeService.verifyKeyAgainstVerifier(key: wrongKey, verifierJson: verifier), false);
     });
   });
 

@@ -1,9 +1,13 @@
 {
-  "name": "Travel Checklist",
-  "short_name": "TravelCheck",
-  "description": "Synchronized travel packing, on-the-go purchases, and return checklist manager",
+  "name": "Repack",
+  "short_name": "Repack",
+  "description": "Zero-Knowledge E2EE travel packing, on-the-go purchases, and return checklist manager",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#090e14",
-  "theme_color": "#00a8e8"
+  "theme_color": "#00a8e8",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
 }

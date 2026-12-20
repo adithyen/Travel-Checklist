@@ -41,16 +41,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final sync = ref.read(syncServiceProvider);
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Settings & Backup')),
+      appBar: AppBar(title: const Text('Settings & Security')),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 48),
         children: [
-          // Phase 2 Cloud Sync Card
+          // Zero-Knowledge E2EE & Google Cloud Sync Card
           FutureBuilder(
             future: sync.getSessionInfo(),
             builder: (context, snap) {
               final info = snap.data;
               final signedIn = info?.token != null;
+              final hasPassphrase = info?.savedPassphrase != null && info!.savedPassphrase!.length >= 6;
               return Card(
                 child: Padding(
                   padding: const EdgeInsets.all(16),
@@ -59,58 +60,98 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     children: [
                       Row(
                         children: [
-                          Icon(
-                            signedIn ? Icons.cloud_done_outlined : Icons.cloud_off_outlined,
-                            color: signedIn ? AppColors.emerald : AppColors.slate,
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(10),
+                            child: Image.asset('assets/repack_logo.png', width: 38, height: 38),
                           ),
-                          const SizedBox(width: 10),
+                          const SizedBox(width: 12),
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text('Cloud Sync (Phase 2)', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+                                const Text(
+                                  'Repack Zero-Knowledge Sync',
+                                  style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16),
+                                ),
                                 Text(
                                   signedIn
-                                      ? 'Signed in as ${info?.email ?? 'User'}'
-                                      : 'Offline guest mode — optional account for Neon sync',
+                                      ? '${info?.email ?? 'Signed in'}${hasPassphrase ? ' · E2EE Unlocked' : ' · Passphrase Required'}'
+                                      : 'Offline guest mode · Optional E2EE Cloud Vault',
                                   style: const TextStyle(fontSize: 12, color: AppColors.slate),
                                 ),
                               ],
                             ),
                           ),
                           if (_syncSnapshot != null)
-                            Chip(label: Text(_syncSnapshot!.status.name.toUpperCase(), style: const TextStyle(fontSize: 11))),
+                            Chip(
+                              label: Text(
+                                _syncSnapshot!.e2eeActive ? 'E2EE' : _syncSnapshot!.status.name.toUpperCase(),
+                                style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                              ),
+                            ),
                         ],
                       ),
                       const SizedBox(height: 12),
-                      if (!signedIn)
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: AppColors.emerald.withValues(alpha: 0.08),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: AppColors.emerald.withValues(alpha: 0.25)),
+                        ),
+                        child: const Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(Icons.verified_user_outlined, size: 16, color: AppColors.emerald),
+                                SizedBox(width: 6),
+                                Text(
+                                  'Privacy Guarantee (Server-Operator Unreadable)',
+                                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: AppColors.emerald),
+                                ),
+                              ],
+                            ),
+                            SizedBox(height: 4),
+                            Text(
+                              '• End-to-End Encrypted locally with AES-256-GCM + PBKDF2-SHA256.\n'
+                              '• Your encryption passphrase never leaves your device.\n'
+                              '• Neon PostgreSQL stores only opaque ciphertext—neither the server operator nor other users can read your trips.\n'
+                              '• Google Sign-In uses only basic profile (openid, email, profile).',
+                              style: TextStyle(fontSize: 11, color: AppColors.slate, height: 1.4),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      if (!signedIn) ...[
                         SizedBox(
                           width: double.infinity,
                           child: FilledButton.icon(
-                            onPressed: () => _showAuthDialog(context, sync),
-                            icon: const Icon(Icons.login_rounded),
-                            label: const Text('Connect Web & Neon Sync Account'),
+                            onPressed: () => _handleGoogleSignIn(context, sync),
+                            icon: const Icon(Icons.g_mobiledata_rounded, size: 24),
+                            label: const Text('Continue with Google'),
                           ),
-                        )
-                      else
+                        ),
+                        const SizedBox(height: 8),
+                        SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton.icon(
+                            onPressed: () => _showAuthDialog(context, sync),
+                            icon: const Icon(Icons.email_outlined, size: 18),
+                            label: const Text('Sign In / Register with Email'),
+                          ),
+                        ),
+                      ] else ...[
                         Row(
                           children: [
                             Expanded(
                               child: FilledButton.icon(
                                 onPressed: _syncing
                                     ? null
-                                    : () async {
-                                        setState(() => _syncing = true);
-                                        final res = await sync.syncNow(uploadLocalSnapshot: true);
-                                        if (mounted) {
-                                          setState(() {
-                                            _syncSnapshot = res;
-                                            _syncing = false;
-                                          });
-                                        }
-                                      },
-                                icon: const Icon(Icons.sync_rounded),
-                                label: Text(_syncing ? 'Syncing...' : 'Sync Now'),
+                                    : () => _syncWithPassphrase(context, sync, info?.savedPassphrase),
+                                icon: const Icon(Icons.lock_outline_rounded, size: 18),
+                                label: Text(_syncing ? 'Encrypting & Syncing...' : 'Sync E2EE Vault'),
                               ),
                             ),
                             const SizedBox(width: 8),
@@ -123,6 +164,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             ),
                           ],
                         ),
+                        if (hasPassphrase)
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: TextButton(
+                              onPressed: () => _syncWithPassphrase(context, sync, null),
+                              child: const Text('Change / Re-enter Encryption Passphrase', style: TextStyle(fontSize: 12)),
+                            ),
+                          ),
+                      ],
                     ],
                   ),
                 ),
@@ -142,8 +192,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   onTap: () async {
                     final map = await backup.buildJsonBackup();
                     final encoded = const JsonEncoder.withIndent('  ').convert(map);
-                    final file = await backup.writeExportFile('travel_checklist_backup.json', utf8.encode(encoded));
-                    await Share.shareXFiles([XFile(file.path)], text: 'Travel Checklist Full Backup');
+                    final file = await backup.writeExportFile('repack_backup.json', utf8.encode(encoded));
+                    await Share.shareXFiles([XFile(file.path)], text: 'Repack Full Backup');
                   },
                 ),
                 const Divider(),
@@ -253,6 +303,95 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     );
   }
 
+  Future<void> _handleGoogleSignIn(BuildContext context, SyncService sync) async {
+    try {
+      final info = await sync.getSessionInfo();
+      await sync.signInWithGoogle(serverUrl: info.serverUrl ?? SyncService.defaultServerUrl);
+      if (!context.mounted) return;
+      await _syncWithPassphrase(context, sync, info.savedPassphrase);
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Google sign-in failed: $e'), backgroundColor: AppColors.crimson),
+        );
+      }
+    }
+  }
+
+  Future<void> _syncWithPassphrase(
+    BuildContext context,
+    SyncService sync,
+    String? existingPassphrase,
+  ) async {
+    var passphrase = existingPassphrase;
+    var remember = true;
+
+    if (passphrase == null || passphrase.length < 6) {
+      final ctrl = TextEditingController();
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (_) => StatefulBuilder(
+          builder: (ctx, setS) => AlertDialog(
+            title: const Text('End-to-End Encryption Key'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Enter your personal encryption passphrase (min 6 chars). Your AES-256-GCM key is derived strictly on this device so the server operator cannot read your data.',
+                  style: TextStyle(fontSize: 12, color: AppColors.slate),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: ctrl,
+                  obscureText: true,
+                  autofocus: true,
+                  decoration: const InputDecoration(labelText: 'Encryption Passphrase *'),
+                ),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Remember on this device', style: TextStyle(fontSize: 13)),
+                  value: remember,
+                  onChanged: (v) => setS(() => remember = v ?? true),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+              FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Unlock & Sync')),
+            ],
+          ),
+        ),
+      );
+      if (ok != true) return;
+      passphrase = ctrl.text;
+    }
+
+    setState(() => _syncing = true);
+    try {
+      final res = await sync.syncEncryptedVault(
+        passphrase: passphrase,
+        rememberPassphraseOnDevice: remember,
+      );
+      if (mounted) {
+        setState(() {
+          _syncSnapshot = res;
+          _syncing = false;
+        });
+        ScaffoldMessenger.of(this.context).showSnackBar(
+          SnackBar(content: Text('Encrypted Vault Synced (v${res.vaultVersion ?? 1})')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _syncing = false);
+        ScaffoldMessenger.of(this.context).showSnackBar(
+          SnackBar(content: Text('$e'), backgroundColor: AppColors.crimson),
+        );
+      }
+    }
+  }
+
   Future<void> _importBackupFlow(BuildContext context, dynamic backup) async {
     final picked = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['json']);
     if (picked == null || picked.files.single.path == null) return;
@@ -336,33 +475,31 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Future<void> _showAuthDialog(BuildContext context, SyncService sync) async {
     final session = await sync.getSessionInfo();
     final urlCtrl = TextEditingController(
-      text: session.serverUrl ?? 'https://travel-checklist-livid.vercel.app',
+      text: session.serverUrl ?? SyncService.defaultServerUrl,
     );
     final emailCtrl = TextEditingController();
     final passCtrl = TextEditingController();
     var isSignUp = false;
-    var uploadLocal = true;
 
     if (!context.mounted) return;
     final ok = await showDialog<bool>(
       context: context,
       builder: (_) => StatefulBuilder(
         builder: (ctx, setS) => AlertDialog(
-          title: Text(isSignUp ? 'Create Sync Account' : 'Sign In to Sync'),
+          title: Text(isSignUp ? 'Create Repack Account' : 'Sign In to Repack'),
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                TextField(controller: urlCtrl, decoration: const InputDecoration(labelText: 'Web App Server URL')),
+                TextField(controller: urlCtrl, decoration: const InputDecoration(labelText: 'Server URL')),
                 const SizedBox(height: 10),
                 TextField(controller: emailCtrl, keyboardType: TextInputType.emailAddress, decoration: const InputDecoration(labelText: 'Email')),
                 const SizedBox(height: 10),
-                TextField(controller: passCtrl, obscureText: true, decoration: const InputDecoration(labelText: 'Password')),
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Upload existing offline journeys'),
-                  value: uploadLocal,
-                  onChanged: (v) => setS(() => uploadLocal = v ?? true),
+                TextField(controller: passCtrl, obscureText: true, decoration: const InputDecoration(labelText: 'Account Password')),
+                const SizedBox(height: 8),
+                const Text(
+                  'After signing in, you will set/enter your Zero-Knowledge E2EE passphrase (stored only on your device).',
+                  style: TextStyle(fontSize: 11, color: AppColors.slate),
                 ),
                 TextButton(
                   onPressed: () => setS(() => isSignUp = !isSignUp),
@@ -387,12 +524,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           password: passCtrl.text,
           isSignUp: isSignUp,
         );
-        final res = await sync.syncNow(uploadLocalSnapshot: uploadLocal);
-        if (mounted) {
-          setState(() => _syncSnapshot = res);
-          ScaffoldMessenger.of(this.context).showSnackBar(
-            SnackBar(content: Text('Sync status: ${res.status.name}')),
-          );
+        if (context.mounted) {
+          await _syncWithPassphrase(context, sync, session.savedPassphrase);
         }
       } catch (e) {
         if (context.mounted) {

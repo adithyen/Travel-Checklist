@@ -40,7 +40,16 @@ class _JourneysScreenState extends ConsumerState<JourneysScreen>
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Journeys'),
+        title: Row(
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: Image.asset('assets/repack_logo.png', width: 28, height: 28),
+            ),
+            const SizedBox(width: 10),
+            const Text('Repack'),
+          ],
+        ),
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(98),
           child: Column(

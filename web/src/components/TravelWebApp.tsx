@@ -7,25 +7,32 @@ import {
   Check,
   CheckCircle2,
   ClipboardCheck,
-  Cloud,
   Download,
   Home,
+  KeyRound,
+  Lock,
   LogOut,
-  Luggage,
   Moon,
   PackageCheck,
   Plus,
   RefreshCw,
-  Share2,
+  ShieldCheck,
   ShoppingBag,
   ShoppingCart,
   Sun,
   Trash2,
   Undo2,
-  Users,
   Wallet,
 } from 'lucide-react';
 import { ACQUISITION_SOURCES, BUILT_IN_TEMPLATES, DEFAULT_CATEGORIES, TRIP_TYPES, UNITS } from '@/lib/constants';
+import {
+  createKeyVerifier,
+  decryptString,
+  deriveMasterKey,
+  encryptString,
+  generateSaltBase64,
+  verifyKeyAgainstVerifier,
+} from '@/lib/e2ee';
 import { computeInventory, formatQty, type InventoryQuantitiesInput } from '@/lib/inventory';
 
 interface AuthUser {
@@ -45,9 +52,9 @@ interface JourneyRow {
   currency: string;
   budgetAmount?: number | null;
   expenseTrackingEnabled: boolean;
-  isShared: boolean;
-  role?: string;
-  stats?: { homeCount: number; packedCount: number; acquiredCount: number };
+  notes?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 interface JourneyItemRow extends InventoryQuantitiesInput {
@@ -65,10 +72,13 @@ interface JourneyItemRow extends InventoryQuantitiesInput {
   currency?: string | null;
   merchant?: string | null;
   notes?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 interface BagRow {
   id: string;
+  journeyId: string;
   name: string;
   bagType: string;
   emptyWeightGrams?: number | null;
@@ -80,6 +90,7 @@ interface BagRow {
 
 interface CheckpointRow {
   id: string;
+  journeyId: string;
   name: string;
   location?: string | null;
   completedAt?: string | null;
@@ -91,6 +102,7 @@ interface CheckpointRow {
 interface VerificationRow {
   id: string;
   checkpointId: string;
+  journeyItemId: string;
   itemNameSnapshot: string;
   expectedQtySnapshot: number;
   status: string;
@@ -98,16 +110,19 @@ interface VerificationRow {
 
 interface ShoppingRow {
   id: string;
+  journeyId: string;
   name: string;
   quantity: number;
   unit: string;
   estimatedPrice?: number | null;
   isPurchased: boolean;
   movedToPacking: boolean;
+  linkedJourneyItemId?: string | null;
 }
 
 interface TaskRow {
   id: string;
+  journeyId: string;
   title: string;
   phase: string;
   isCompleted: boolean;
@@ -115,6 +130,7 @@ interface TaskRow {
 
 interface ExpenseRow {
   id: string;
+  journeyId: string;
   title: string;
   category: string;
   phase: string;
@@ -125,6 +141,7 @@ interface ExpenseRow {
 
 interface EventRow {
   id: string;
+  journeyId: string;
   journeyItemId: string;
   eventType: string;
   quantityDelta: number;
@@ -134,31 +151,57 @@ interface EventRow {
   occurredAt: string;
 }
 
-interface JourneyBundle {
-  role: string;
-  journey: JourneyRow;
+interface EncryptedVaultSnapshot {
+  app: 'TravelChecklist';
+  schemaVersion: number;
+  exportedAt: string;
+  journeys: JourneyRow[];
   bags: BagRow[];
-  items: JourneyItemRow[];
-  allocations: Array<{ id: string; journeyItemId: string; bagId: string; quantity: number }>;
+  journeyItems: JourneyItemRow[];
+  itemAllocations: Array<{ id: string; journeyItemId: string; bagId: string; quantity: number }>;
   checkpoints: CheckpointRow[];
   checkpointVerifications: VerificationRow[];
   shoppingItems: ShoppingRow[];
-  tasks: TaskRow[];
+  journeyTasks: TaskRow[];
   expenses: ExpenseRow[];
-  events: EventRow[];
-  memberships: Array<{ id: string; userId: string; role: string; name: string; email: string }>;
+  inventoryEvents: EventRow[];
+  [key: string]: unknown;
+}
+
+function emptySnapshot(): EncryptedVaultSnapshot {
+  return {
+    app: 'TravelChecklist',
+    schemaVersion: 1,
+    exportedAt: new Date().toISOString(),
+    journeys: [],
+    bags: [],
+    journeyItems: [],
+    itemAllocations: [],
+    checkpoints: [],
+    checkpointVerifications: [],
+    shoppingItems: [],
+    journeyTasks: [],
+    expenses: [],
+    inventoryEvents: [],
+  };
 }
 
 export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | null }) {
   const [user, setUser] = useState<AuthUser | null>(initialUser);
   const [dark, setDark] = useState(true);
-  const [journeys, setJourneys] = useState<JourneyRow[]>([]);
+  const [vaultKey, setVaultKey] = useState<CryptoKey | null>(null);
+  const [vaultSalt, setVaultSalt] = useState<string | null>(null);
+  const [vaultVerifier, setVaultVerifier] = useState<string | null>(null);
+  const [vaultVersion, setVaultVersion] = useState<number | null>(null);
+  const [snapshot, setSnapshot] = useState<EncryptedVaultSnapshot>(emptySnapshot());
+  const [passphraseInput, setPassphraseInput] = useState('');
+  const [passphraseError, setPassphraseError] = useState<string | null>(null);
+  const [syncingVault, setSyncingVault] = useState(false);
+
   const [selectedJourneyId, setSelectedJourneyId] = useState<string | null>(null);
-  const [bundle, setBundle] = useState<JourneyBundle | null>(null);
-  const [loading, setLoading] = useState(false);
   const [statusFilter, setStatusFilter] = useState<'all' | 'upcoming' | 'ongoing' | 'previous'>('all');
   const [coreTab, setCoreTab] = useState<'packing' | 'acquired' | 'return'>('packing');
-  const [sidePanel, setSidePanel] = useState<'none' | 'bags' | 'checkpoints' | 'shopping' | 'tasks' | 'expenses' | 'share'>('none');
+  const [sidePanel, setSidePanel] = useState<'none' | 'bags' | 'checkpoints' | 'shopping' | 'tasks' | 'expenses' | 'privacy'>('none');
   const [search, setSearch] = useState('');
   const [hideDone, setHideDone] = useState(false);
   const [quickAddName, setQuickAddName] = useState('');
@@ -169,10 +212,8 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
   const [showAcquireModal, setShowAcquireModal] = useState(false);
   const [showBulkModal, setShowBulkModal] = useState(false);
   const [activeItemModal, setActiveItemModal] = useState<JourneyItemRow | null>(null);
-  const [inviteLink, setInviteLink] = useState<string | null>(null);
-  const [joinToken, setJoinToken] = useState('');
 
-  // Auth form state
+  // Email auth form state
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -188,43 +229,124 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
     setTimeout(() => setToast((curr) => (curr === msg ? null : curr)), 3500);
   }, []);
 
-  const loadJourneys = useCallback(async () => {
+  const fetchVaultMeta = useCallback(async () => {
     if (!user) return;
-    setLoading(true);
+    const res = await fetch('/api/vault');
+    if (res.ok) {
+      const data = await res.json();
+      setVaultSalt(data.e2eeSalt ?? generateSaltBase64());
+      setVaultVerifier(data.e2eeVerifier ?? null);
+      setVaultVersion(data.vault?.version ?? null);
+      return data as {
+        e2eeSalt: string;
+        e2eeVerifier: string | null;
+        vault: { iv: string; ciphertext: string; version: number } | null;
+      };
+    }
+    return null;
+  }, [user]);
+
+  useEffect(() => {
+    if (user) {
+      fetchVaultMeta();
+    }
+  }, [user, fetchVaultMeta]);
+
+  async function unlockVault(e?: React.FormEvent) {
+    if (e) e.preventDefault();
+    setPassphraseError(null);
+    if (passphraseInput.trim().length < 6) {
+      setPassphraseError('Passphrase must be at least 6 characters.');
+      return;
+    }
+
+    setSyncingVault(true);
     try {
-      const res = await fetch('/api/journeys');
-      if (res.ok) {
-        const data = await res.json();
-        const list = (data.journeys ?? []) as JourneyRow[];
-        setJourneys(list);
-        if (!selectedJourneyId && list.length > 0) {
-          setSelectedJourneyId(list[0].id);
+      const meta = await fetchVaultMeta();
+      const salt = meta?.e2eeSalt ?? vaultSalt ?? generateSaltBase64();
+      const key = await deriveMasterKey(passphraseInput, salt);
+
+      if (meta?.e2eeVerifier) {
+        const ok = await verifyKeyAgainstVerifier(key, meta.e2eeVerifier);
+        if (!ok) {
+          setPassphraseError('Incorrect encryption passphrase. Unable to decrypt vault.');
+          return;
         }
       }
+
+      let loaded = emptySnapshot();
+      if (meta?.vault) {
+        const plain = await decryptString(meta.vault.iv, meta.vault.ciphertext, key);
+        loaded = { ...emptySnapshot(), ...JSON.parse(plain) };
+      }
+
+      setVaultSalt(salt);
+      setVaultKey(key);
+      setSnapshot(loaded);
+      if (loaded.journeys.length > 0 && !selectedJourneyId) {
+        setSelectedJourneyId(loaded.journeys[0].id);
+      }
+
+      // Initialize verifier if first time
+      if (!meta?.e2eeVerifier) {
+        const newVerifier = await createKeyVerifier(key);
+        const enc = await encryptString(JSON.stringify(loaded), key);
+        const putRes = await fetch('/api/vault', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            iv: enc.iv,
+            ciphertext: enc.ciphertext,
+            e2eeSalt: salt,
+            e2eeVerifier: newVerifier,
+          }),
+        });
+        if (putRes.ok) {
+          const putData = await putRes.json();
+          setVaultVerifier(newVerifier);
+          setVaultVersion(putData.version);
+        }
+      }
+      showToast('Zero-Knowledge Vault unlocked');
+    } catch (err) {
+      setPassphraseError(err instanceof Error ? err.message : 'Failed to unlock vault');
     } finally {
-      setLoading(false);
+      setSyncingVault(false);
     }
-  }, [user, selectedJourneyId]);
+  }
 
-  const loadBundle = useCallback(async (jId: string) => {
-    const res = await fetch(`/api/journeys/${jId}`);
-    if (res.ok) {
-      const data = (await res.json()) as JourneyBundle;
-      setBundle(data);
-    }
-  }, []);
+  const persistEncryptedSnapshot = useCallback(
+    async (next: EncryptedVaultSnapshot) => {
+      const updated = { ...next, exportedAt: new Date().toISOString() };
+      setSnapshot(updated);
+      if (!vaultKey || !vaultSalt) return;
+      setSyncingVault(true);
+      try {
+        const enc = await encryptString(JSON.stringify(updated), vaultKey);
+        const res = await fetch('/api/vault', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            iv: enc.iv,
+            ciphertext: enc.ciphertext,
+            e2eeSalt: vaultSalt,
+            expectedVersion: vaultVersion ?? undefined,
+          }),
+        });
+        if (res.ok) {
+          const d = await res.json();
+          setVaultVersion(d.version);
+        } else if (res.status === 409) {
+          showToast('Newer vault version on server — tap Refresh to sync');
+        }
+      } finally {
+        setSyncingVault(false);
+      }
+    },
+    [vaultKey, vaultSalt, vaultVersion, showToast],
+  );
 
-  useEffect(() => {
-    loadJourneys();
-  }, [loadJourneys]);
-
-  useEffect(() => {
-    if (user && selectedJourneyId) {
-      loadBundle(selectedJourneyId);
-    }
-  }, [user, selectedJourneyId, loadBundle]);
-
-  async function handleAuth(e: React.FormEvent) {
+  async function handleEmailAuth(e: React.FormEvent) {
     e.preventDefault();
     setAuthError(null);
     const endpoint = authMode === 'login' ? '/api/auth/login' : '/api/auth/register';
@@ -239,88 +361,256 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
       return;
     }
     setUser({ userId: data.user.id, email: data.user.email, name: data.user.name });
-    showToast(`Signed in as ${data.user.email}`);
   }
 
   async function handleLogout() {
     await fetch('/api/auth/me', { method: 'DELETE' });
     setUser(null);
-    setJourneys([]);
-    setBundle(null);
+    setVaultKey(null);
+    setSnapshot(emptySnapshot());
     setSelectedJourneyId(null);
+    setPassphraseInput('');
   }
 
+  const selectedJourney = useMemo(
+    () => snapshot.journeys.find((j) => j.id === selectedJourneyId) ?? null,
+    [snapshot.journeys, selectedJourneyId],
+  );
+
+  const journeyItems = useMemo(
+    () => snapshot.journeyItems.filter((i) => i.journeyId === selectedJourneyId),
+    [snapshot.journeyItems, selectedJourneyId],
+  );
+
+  const journeyBags = useMemo(
+    () => snapshot.bags.filter((b) => b.journeyId === selectedJourneyId),
+    [snapshot.bags, selectedJourneyId],
+  );
+
+  const journeyCheckpoints = useMemo(
+    () => snapshot.checkpoints.filter((c) => c.journeyId === selectedJourneyId),
+    [snapshot.checkpoints, selectedJourneyId],
+  );
+
+  const journeyShopping = useMemo(
+    () => snapshot.shoppingItems.filter((s) => s.journeyId === selectedJourneyId),
+    [snapshot.shoppingItems, selectedJourneyId],
+  );
+
+  const journeyTasks = useMemo(
+    () => snapshot.journeyTasks.filter((t) => t.journeyId === selectedJourneyId),
+    [snapshot.journeyTasks, selectedJourneyId],
+  );
+
+  const journeyExpenses = useMemo(
+    () => snapshot.expenses.filter((e) => e.journeyId === selectedJourneyId),
+    [snapshot.expenses, selectedJourneyId],
+  );
+
+  const journeyEvents = useMemo(
+    () => snapshot.inventoryEvents.filter((e) => e.journeyId === selectedJourneyId),
+    [snapshot.inventoryEvents, selectedJourneyId],
+  );
+
+  const itemMetrics = useMemo(() => {
+    const home = journeyItems.filter((i) => i.source === 'home');
+    const packedOut = home.filter((i) => computeInventory(i).isOutboundFullyPacked).length;
+    const acq = journeyItems.filter((i) => i.acquiredQty > 0 || i.source !== 'home');
+    const ret = journeyItems.filter((i) => computeInventory(i).returnChecklistQty > 1e-6);
+    const verifiedHome = ret.filter((i) => computeInventory(i).isVerifiedHomeComplete).length;
+    const lost = journeyItems.filter((i) => i.lostQty > 1e-6);
+    const lent = journeyItems.filter((i) => i.lentQty > 1e-6);
+    const depleted = journeyItems.filter((i) => computeInventory(i).isFullyDepletedInactive);
+    return { home, packedOut, acq, ret, verifiedHome, lost, lent, depleted };
+  }, [journeyItems]);
+
   async function mutateItem(itemId: string, action: string, extra: Record<string, unknown> = {}) {
-    if (!bundle) return;
-    const res = await fetch(`/api/journeys/${bundle.journey.id}/items`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ itemId, action, ...extra }),
+    if (!selectedJourney) return;
+    const item = snapshot.journeyItems.find((i) => i.id === itemId);
+    if (!item) return;
+
+    const d = computeInventory(item);
+    let updatedItem = { ...item };
+    let delta = Number(extra.delta ?? 0);
+    let eventType = action;
+
+    if (action === 'toggle_outbound') {
+      const target = d.isOutboundFullyPacked ? 0 : item.plannedQty;
+      delta = target - item.packedOutboundQty;
+      updatedItem.packedOutboundQty = target;
+      eventType = delta >= 0 ? 'packed_outbound' : 'unpacked_outbound';
+    } else if (action === 'set_outbound_qty') {
+      const target = Math.max(0, Math.min(Number(extra.qty ?? 0), item.plannedQty));
+      delta = target - item.packedOutboundQty;
+      updatedItem.packedOutboundQty = target;
+      eventType = delta >= 0 ? 'packed_outbound' : 'unpacked_outbound';
+    } else if (action === 'toggle_return_packed') {
+      const target = d.isReturnFullyPacked ? 0 : d.returnChecklistQty;
+      delta = target - item.packedReturnQty;
+      updatedItem.packedReturnQty = target;
+      eventType = 'packed_return';
+    } else if (action === 'toggle_verified_home') {
+      const target = d.isVerifiedHomeComplete ? 0 : d.returnChecklistQty;
+      delta = target - item.verifiedHomeQty;
+      updatedItem.verifiedHomeQty = target;
+      eventType = 'verified_home';
+    } else if (action === 'acquire_more') {
+      if (delta <= 0) return;
+      updatedItem.acquiredQty += delta;
+      eventType = 'acquired';
+    } else if (action === 'consumed') {
+      if (delta > d.inHandQty + 1e-6) return showToast('Cannot consume more than available');
+      updatedItem.consumedQty += delta;
+    } else if (action === 'discarded') {
+      if (delta > d.inHandQty + 1e-6) return showToast('Cannot discard more than available');
+      updatedItem.discardedQty += delta;
+    } else if (action === 'gifted') {
+      if (delta > d.inHandQty + 1e-6) return showToast('Cannot gift more than available');
+      updatedItem.giftedQty += delta;
+    } else if (action === 'left_behind') {
+      if (delta > d.inHandQty + 1e-6) return showToast('Exceeds available quantity');
+      updatedItem.leftBehindQty += delta;
+    } else if (action === 'returned_to_owner') {
+      if (delta > d.inHandQty + 1e-6) return showToast('Exceeds available quantity');
+      updatedItem.returnedToOwnerQty += delta;
+    } else if (action === 'lost') {
+      if (delta > d.inHandQty + 1e-6) return showToast('Exceeds available quantity');
+      updatedItem.lostQty += delta;
+    } else if (action === 'recovered') {
+      updatedItem.lostQty = Math.max(0, updatedItem.lostQty - delta);
+    } else if (action === 'lent') {
+      if (delta > d.inHandQty + 1e-6) return showToast('Exceeds available quantity');
+      updatedItem.lentQty += delta;
+    } else if (action === 'recovered_from_borrower') {
+      updatedItem.lentQty = Math.max(0, updatedItem.lentQty - delta);
+    } else if (action === 'undo_event') {
+      const ev = snapshot.inventoryEvents.find((e) => e.id === extra.eventId);
+      if (!ev || ev.isReversed) return;
+      const ed = ev.quantityDelta;
+      if (ev.eventType === 'consumed') updatedItem.consumedQty = Math.max(0, updatedItem.consumedQty - ed);
+      if (ev.eventType === 'discarded') updatedItem.discardedQty = Math.max(0, updatedItem.discardedQty - ed);
+      if (ev.eventType === 'gifted') updatedItem.giftedQty = Math.max(0, updatedItem.giftedQty - ed);
+      if (ev.eventType === 'lost') updatedItem.lostQty = Math.max(0, updatedItem.lostQty - ed);
+      if (ev.eventType === 'recovered') updatedItem.lostQty += ed;
+      if (ev.eventType === 'lent') updatedItem.lentQty = Math.max(0, updatedItem.lentQty - ed);
+      eventType = 'undo';
+      delta = -ed;
+    }
+
+    const nextD = computeInventory(updatedItem);
+    updatedItem.packedReturnQty = Math.min(updatedItem.packedReturnQty, nextD.returnChecklistQty);
+    updatedItem.verifiedHomeQty = Math.min(updatedItem.verifiedHomeQty, nextD.returnChecklistQty);
+    updatedItem.updatedAt = new Date().toISOString();
+
+    const newEv: EventRow = {
+      id: crypto.randomUUID(),
+      journeyId: selectedJourney.id,
+      journeyItemId: item.id,
+      eventType,
+      quantityDelta: delta,
+      note: `${eventType.replaceAll('_', ' ')} (${delta})`,
+      actorName: user?.name ?? 'Me',
+      isReversed: false,
+      occurredAt: new Date().toISOString(),
+    };
+
+    const nextEvents =
+      action === 'undo_event'
+        ? snapshot.inventoryEvents.map((e) => (e.id === extra.eventId ? { ...e, isReversed: true } : e))
+        : snapshot.inventoryEvents;
+
+    await persistEncryptedSnapshot({
+      ...snapshot,
+      journeyItems: snapshot.journeyItems.map((i) => (i.id === itemId ? updatedItem : i)),
+      inventoryEvents: [newEv, ...nextEvents],
     });
-    const data = await res.json();
-    if (!res.ok) {
-      showToast(data.error ?? 'Action failed');
-      return;
-    }
-    await loadBundle(bundle.journey.id);
-    await loadJourneys();
-    if (activeItemModal?.id === itemId && data.item) {
-      setActiveItemModal(data.item);
-    }
+    if (activeItemModal?.id === itemId) setActiveItemModal(updatedItem);
   }
 
   async function handleQuickAdd(e: React.FormEvent) {
     e.preventDefault();
-    if (!bundle || !quickAddName.trim()) return;
-    const res = await fetch(`/api/journeys/${bundle.journey.id}/items`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: 'packing', name: quickAddName.trim() }),
+    if (!selectedJourney || !quickAddName.trim()) return;
+    const now = new Date().toISOString();
+    const newItem: JourneyItemRow = {
+      id: crypto.randomUUID(),
+      journeyId: selectedJourney.id,
+      name: quickAddName.trim(),
+      categoryId: 'cat_misc',
+      unit: 'pieces',
+      itemType: 'reusable',
+      priority: 'normal',
+      source: 'home',
+      returnRequirement: 'must_return',
+      ownerType: 'self',
+      isLastMinute: false,
+      plannedQty: 1,
+      packedOutboundQty: 0,
+      acquiredQty: 0,
+      consumedQty: 0,
+      discardedQty: 0,
+      giftedQty: 0,
+      leftBehindQty: 0,
+      returnedToOwnerQty: 0,
+      lostQty: 0,
+      damagedQty: 0,
+      lentQty: 0,
+      packedReturnQty: 0,
+      verifiedHomeQty: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    setQuickAddName('');
+    await persistEncryptedSnapshot({
+      ...snapshot,
+      journeyItems: [...snapshot.journeyItems, newItem],
     });
-    if (res.ok) {
-      setQuickAddName('');
-      await loadBundle(bundle.journey.id);
-      await loadJourneys();
-    }
   }
 
   async function applyTemplate(tplId: string) {
-    if (!bundle) return;
+    if (!selectedJourney) return;
     const tpl = BUILT_IN_TEMPLATES.find((t) => t.id === tplId);
     if (!tpl) return;
-    await fetch(`/api/journeys/${bundle.journey.id}/items`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: 'bulk_packing', items: tpl.items }),
+    const now = new Date().toISOString();
+    const added: JourneyItemRow[] = tpl.items.map((ti) => ({
+      id: crypto.randomUUID(),
+      journeyId: selectedJourney.id,
+      name: ti.name,
+      categoryId: ti.categoryId,
+      unit: ti.unit,
+      itemType: 'reusable',
+      priority: ti.priority,
+      source: 'home',
+      returnRequirement: 'must_return',
+      ownerType: 'self',
+      isLastMinute: ti.isLastMinute,
+      plannedQty: ti.quantity,
+      packedOutboundQty: 0,
+      acquiredQty: 0,
+      consumedQty: 0,
+      discardedQty: 0,
+      giftedQty: 0,
+      leftBehindQty: 0,
+      returnedToOwnerQty: 0,
+      lostQty: 0,
+      damagedQty: 0,
+      lentQty: 0,
+      packedReturnQty: 0,
+      verifiedHomeQty: 0,
+      createdAt: now,
+      updatedAt: now,
+    }));
+    await persistEncryptedSnapshot({
+      ...snapshot,
+      journeyItems: [...snapshot.journeyItems, ...added],
     });
-    await loadBundle(bundle.journey.id);
-    await loadJourneys();
     showToast(`Applied "${tpl.name}" template`);
   }
 
-  async function acceptInvite() {
-    if (!joinToken.trim()) return;
-    const res = await fetch('/api/invitations/accept', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: joinToken.trim() }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      showToast(data.error ?? 'Could not join trip');
-      return;
-    }
-    setJoinToken('');
-    await loadJourneys();
-    setSelectedJourneyId(data.journeyId);
-    showToast('Joined shared journey!');
-  }
-
   function exportCsv() {
-    if (!bundle) return;
+    if (!selectedJourney) return;
     const headers = ['Name', 'Source', 'Unit', 'Planned', 'PackedOut', 'Acquired', 'Consumed', 'Discarded', 'Lost', 'Active', 'ReturnPacked', 'VerifiedHome', 'Status'];
     const lines = [headers.join(',')];
-    for (const item of bundle.items) {
+    for (const item of journeyItems) {
       const d = computeInventory(item);
       lines.push([
         `"${item.name.replaceAll('"', '""')}"`,
@@ -342,46 +632,33 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${bundle.journey.name.replaceAll(' ', '_')}_inventory.csv`;
+    a.download = `${selectedJourney.name.replaceAll(' ', '_')}_repack.csv`;
     a.click();
     URL.revokeObjectURL(url);
   }
 
   const filteredJourneys = useMemo(() => {
-    return journeys.filter((j) => {
+    return snapshot.journeys.filter((j) => {
       if (statusFilter === 'upcoming') return j.status === 'planning' || j.status === 'upcoming';
       if (statusFilter === 'ongoing') return j.status === 'ongoing';
       if (statusFilter === 'previous') return ['completed', 'cancelled', 'archived'].includes(j.status);
       return true;
     });
-  }, [journeys, statusFilter]);
+  }, [snapshot.journeys, statusFilter]);
 
-  const itemMetrics = useMemo(() => {
-    if (!bundle) return null;
-    const items = bundle.items;
-    const home = items.filter((i) => i.source === 'home');
-    const packedOut = home.filter((i) => computeInventory(i).isOutboundFullyPacked).length;
-    const acq = items.filter((i) => i.acquiredQty > 0 || i.source !== 'home');
-    const ret = items.filter((i) => computeInventory(i).returnChecklistQty > 1e-6);
-    const verifiedHome = ret.filter((i) => computeInventory(i).isVerifiedHomeComplete).length;
-    const lost = items.filter((i) => i.lostQty > 1e-6);
-    const lent = items.filter((i) => i.lentQty > 1e-6);
-    const depleted = items.filter((i) => computeInventory(i).isFullyDepletedInactive);
-    return { home, packedOut, acq, ret, verifiedHome, lost, lent, depleted };
-  }, [bundle]);
-
+  // --------------------------------------------------------------------------
+  // 1. SIGN-IN SCREEN (Google OAuth + Zero-Knowledge Privacy Details)
+  // --------------------------------------------------------------------------
   if (!user) {
     return (
       <div className="min-h-screen flex items-center justify-center p-4 bg-[var(--bg-canvas)]">
-        <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-7 shadow-xl">
-          <div className="flex items-center justify-between mb-6">
+        <div className="w-full max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-7 shadow-xl space-y-5">
+          <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
-              <div className="h-10 w-10 rounded-xl bg-sky-500/15 text-sky-400 flex items-center justify-center">
-                <Luggage className="h-5 w-5" />
-              </div>
+              <img src="/repack-logo.png" alt="Repack logo" className="h-11 w-11 rounded-xl" />
               <div>
-                <h1 className="text-lg font-bold tracking-tight">Travel Checklist</h1>
-                <p className="text-xs text-[var(--text-muted)]">Phase 2 · Neon PostgreSQL Sync</p>
+                <h1 className="text-xl font-bold tracking-tight">Repack</h1>
+                <p className="text-xs text-[var(--text-muted)]">v1.0.1 · Zero-Knowledge Travel Checklists</p>
               </div>
             </div>
             <button
@@ -393,11 +670,46 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
             </button>
           </div>
 
-          <p className="text-sm text-[var(--text-muted)] mb-5">
-            Sign in or create an account to synchronize journeys across the mobile app and web, collaborate on IV tours or group trips, and manage your return inventory.
-          </p>
+          {/* Privacy & End-to-End Encryption Guarantees */}
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 space-y-2">
+            <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs">
+              <ShieldCheck className="h-4 w-4" />
+              Zero-Knowledge End-to-End Encryption (Server-Operator Unreadable)
+            </div>
+            <ul className="text-xs text-[var(--text-muted)] space-y-1.5 list-disc pl-4">
+              <li>
+                <strong className="text-[var(--text-primary)]">Client-side AES-256-GCM + PBKDF2-SHA256:</strong> Your trips, items, purchases, receipts, and notes are encrypted on your phone or browser before upload.
+              </li>
+              <li>
+                <strong className="text-[var(--text-primary)]">Unreadable to server operators:</strong> Neon PostgreSQL stores only opaque ciphertext blobs—neither the server operator nor other users can read your stored data.
+              </li>
+              <li>
+                <strong className="text-[var(--text-primary)]">Google Sign-In scope:</strong> Uses only <code className="text-sky-400">openid email profile</code> for authentication. Google never receives your encryption key or packing lists.
+              </li>
+            </ul>
+          </div>
 
-          <form onSubmit={handleAuth} className="space-y-3">
+          {/* Google Sign-In Primary Option */}
+          <a
+            href="/api/auth/google?platform=web"
+            className="w-full flex items-center justify-center gap-3 rounded-xl bg-white text-slate-900 hover:bg-slate-100 font-semibold py-2.5 px-4 text-sm transition border border-slate-300 shadow-sm"
+          >
+            <svg className="h-4 w-4" viewBox="0 0 24 24">
+              <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z" />
+              <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z" />
+              <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z" />
+              <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z" />
+            </svg>
+            Continue with Google
+          </a>
+
+          <div className="relative flex items-center py-1">
+            <div className="flex-grow border-t border-[var(--border-subtle)]" />
+            <span className="mx-3 text-[11px] uppercase text-[var(--text-muted)]">or use email</span>
+            <div className="flex-grow border-t border-[var(--border-subtle)]" />
+          </div>
+
+          <form onSubmit={handleEmailAuth} className="space-y-3">
             {authMode === 'register' && (
               <input
                 type="text"
@@ -419,7 +731,7 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
               type="password"
               required
               minLength={6}
-              placeholder="Password (min 6 chars)"
+              placeholder="Account password (min 6 chars)"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm outline-none focus:border-sky-500"
@@ -429,7 +741,7 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
               type="submit"
               className="w-full rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold py-2.5 text-sm transition cursor-pointer"
             >
-              {authMode === 'login' ? 'Sign In' : 'Create Sync Account'}
+              {authMode === 'login' ? 'Sign In with Email' : 'Create Repack Account'}
             </button>
           </form>
 
@@ -438,36 +750,95 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
               setAuthMode(authMode === 'login' ? 'register' : 'login');
               setAuthError(null);
             }}
-            className="mt-4 w-full text-center text-xs text-sky-400 hover:underline cursor-pointer"
+            className="w-full text-center text-xs text-sky-400 hover:underline cursor-pointer"
           >
-            {authMode === 'login' ? 'Need an account? Register now' : 'Already have an account? Sign in'}
+            {authMode === 'login' ? 'Need an account? Register with email' : 'Already have an account? Sign in'}
           </button>
         </div>
       </div>
     );
   }
 
+  // --------------------------------------------------------------------------
+  // 2. E2EE PASSPHRASE UNLOCK SCREEN (Shown right after Sign-In!)
+  // --------------------------------------------------------------------------
+  if (!vaultKey) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4 bg-[var(--bg-canvas)]">
+        <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-7 shadow-xl space-y-5">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <img src="/repack-logo.png" alt="Repack logo" className="h-10 w-10 rounded-xl" />
+              <div>
+                <h1 className="text-lg font-bold">Unlock E2EE Vault</h1>
+                <p className="text-xs text-[var(--text-muted)]">Signed in as {user.email}</p>
+              </div>
+            </div>
+            <button onClick={handleLogout} className="text-xs text-[var(--text-muted)] hover:underline">
+              Sign Out
+            </button>
+          </div>
+
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 space-y-1.5 text-xs text-[var(--text-muted)]">
+            <div className="flex items-center gap-1.5 text-emerald-400 font-bold">
+              <Lock className="h-3.5 w-3.5" /> Zero-Knowledge Privacy Active
+            </div>
+            <p>
+              Your passphrase derives your <strong>AES-256-GCM</strong> key locally in your browser using <strong>PBKDF2-SHA256 (100,000 rounds)</strong>.
+              It is never sent to Repack servers—so the server operator cannot decrypt or inspect your trips.
+            </p>
+            <p className="text-amber-300">
+              Use the same passphrase on your Android phone and Web browser to decrypt your synced vault.
+            </p>
+          </div>
+
+          <form onSubmit={unlockVault} className="space-y-3">
+            <input
+              type="password"
+              required
+              minLength={6}
+              autoFocus
+              value={passphraseInput}
+              onChange={(e) => setPassphraseInput(e.target.value)}
+              placeholder={vaultVerifier ? 'Enter your encryption passphrase' : 'Create a personal encryption passphrase (min 6 chars)'}
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm outline-none focus:border-sky-500"
+            />
+            {passphraseError && <p className="text-xs text-red-400 font-medium">{passphraseError}</p>}
+            <button
+              type="submit"
+              disabled={syncingVault}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold py-2.5 text-sm transition cursor-pointer"
+            >
+              <KeyRound className="h-4 w-4" />
+              {syncingVault ? 'Deriving Key & Decrypting...' : (vaultVerifier ? 'Decrypt & Open Vault' : 'Set Passphrase & Initialize Vault')}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 3. AUTHENTICATED & DECRYPTED REPACK WORKSPACE
+  // --------------------------------------------------------------------------
   return (
     <div className="min-h-screen flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      {/* Top Bar */}
       <header className="sticky top-0 z-20 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur px-4 lg:px-6 h-14 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <div className="h-8 w-8 rounded-lg bg-sky-500/15 text-sky-400 flex items-center justify-center">
-            <Luggage className="h-4 w-4" />
-          </div>
-          <span className="font-bold tracking-tight">Travel Checklist</span>
+          <img src="/repack-logo.png" alt="Repack logo" className="h-8 w-8 rounded-lg" />
+          <span className="font-bold tracking-tight">Repack</span>
           <span className="hidden sm:inline-flex items-center gap-1 rounded-full bg-emerald-500/15 text-emerald-400 px-2.5 py-0.5 text-[11px] font-semibold">
-            <Cloud className="h-3 w-3" /> Neon Synced
+            <Lock className="h-3 w-3" /> E2EE Vault v{vaultVersion ?? 1}
           </span>
         </div>
         <div className="flex items-center gap-2">
           <span className="hidden md:inline text-xs text-[var(--text-muted)]">{user.email}</span>
           <button
-            onClick={() => loadJourneys()}
+            onClick={() => unlockVault()}
             className="p-2 rounded-lg border border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)]"
-            title="Refresh from Neon"
+            title="Pull & Decrypt Latest Encrypted Vault"
           >
-            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`h-4 w-4 ${syncingVault ? 'animate-spin' : ''}`} />
           </button>
           <button
             onClick={() => setDark(!dark)}
@@ -516,11 +887,15 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
             <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1">
               {filteredJourneys.length === 0 ? (
                 <p className="text-xs text-[var(--text-muted)] py-6 text-center">
-                  No journeys yet. Create one or sync from the mobile app.
+                  No journeys in your encrypted vault yet. Create one or sync from the Repack Android app.
                 </p>
               ) : (
                 filteredJourneys.map((j) => {
                   const active = j.id === selectedJourneyId;
+                  const jItems = snapshot.journeyItems.filter((i) => i.journeyId === j.id);
+                  const home = jItems.filter((i) => i.source === 'home');
+                  const packed = home.filter((i) => computeInventory(i).isOutboundFullyPacked).length;
+                  const acq = jItems.filter((i) => i.acquiredQty > 0).length;
                   return (
                     <button
                       key={j.id}
@@ -538,72 +913,52 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
                         </span>
                       </div>
                       <p className="text-xs text-[var(--text-muted)] mt-1">
-                        {j.tripType.replace('_', ' ')} · {j.stats?.packedCount ?? 0}/{j.stats?.homeCount ?? 0} packed · {j.stats?.acquiredCount ?? 0} acquired
+                        {j.tripType.replace('_', ' ')} · {packed}/{home.length} packed · {acq} acquired
                       </p>
                     </button>
                   );
                 })
               )}
             </div>
-
-            {/* Join shared trip token */}
-            <div className="pt-2 border-t border-[var(--border-subtle)] flex gap-1.5">
-              <input
-                value={joinToken}
-                onChange={(e) => setJoinToken(e.target.value)}
-                placeholder="Paste invite token..."
-                className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs outline-none"
-              />
-              <button
-                onClick={acceptInvite}
-                className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--bg-elevated)]"
-              >
-                Join
-              </button>
-            </div>
           </div>
         </aside>
 
         {/* Main Workspace */}
         <main className="lg:col-span-8 xl:col-span-9 space-y-4">
-          {!bundle || !itemMetrics ? (
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-12 text-center">
-              <Luggage className="h-10 w-10 text-sky-400 mx-auto mb-3 opacity-80" />
+          {!selectedJourney ? (
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-12 text-center space-y-3">
+              <img src="/repack-logo.png" alt="Repack" className="h-14 w-14 rounded-2xl mx-auto" />
               <h2 className="text-lg font-bold">Select or Create a Journey</h2>
-              <p className="text-sm text-[var(--text-muted)] mt-1">
-                Manage Packing, On-the-Go Purchases, Consumables, Luggage, Checkpoints, and Return Verification in real time.
+              <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto">
+                Everything in Repack is encrypted client-side with AES-256-GCM before syncing to Neon PostgreSQL—unreadable to the server operator.
               </p>
             </div>
           ) : (
             <>
-              {/* Journey Header + Progress Hero */}
               <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <div className="flex items-center gap-2">
-                      <h1 className="text-xl font-bold tracking-tight">{bundle.journey.name}</h1>
+                      <h1 className="text-xl font-bold tracking-tight">{selectedJourney.name}</h1>
                       <select
-                        value={bundle.journey.status}
-                        onChange={async (e) => {
-                          await fetch(`/api/journeys/${bundle.journey.id}`, {
-                            method: 'PATCH',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ status: e.target.value }),
-                          });
-                          await loadBundle(bundle.journey.id);
-                          await loadJourneys();
-                        }}
+                        value={selectedJourney.status}
+                        onChange={(e) =>
+                          persistEncryptedSnapshot({
+                            ...snapshot,
+                            journeys: snapshot.journeys.map((j) =>
+                              j.id === selectedJourney.id ? { ...j, status: e.target.value } : j,
+                            ),
+                          })
+                        }
                         className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-xs font-semibold"
                       >
                         {['planning', 'upcoming', 'ongoing', 'completed', 'cancelled', 'archived'].map((s) => (
-                          <option key={s} value={s}>
-                            {s.toUpperCase()}
-                          </option>
+                          <option key={s} value={s}>{s.toUpperCase()}</option>
                         ))}
                       </select>
                     </div>
                     <p className="text-xs text-[var(--text-muted)] mt-1">
-                      Role: {bundle.role} · Currency: {bundle.journey.currency}
+                      Encrypted locally · Currency: {selectedJourney.currency}
                     </p>
                   </div>
 
@@ -616,13 +971,9 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
                       }}
                       className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-semibold"
                     >
-                      <option value="" disabled>
-                        + Apply Template
-                      </option>
+                      <option value="" disabled>+ Apply Template</option>
                       {BUILT_IN_TEMPLATES.map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.name}
-                        </option>
+                        <option key={t.id} value={t.id}>{t.name}</option>
                       ))}
                     </select>
                     <button
@@ -676,12 +1027,12 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
                 {/* Secondary Module Pills */}
                 <div className="flex flex-wrap gap-2 mt-4 pt-3 border-t border-[var(--border-subtle)]">
                   {[
-                    { id: 'bags', label: `Bags (${bundle.bags.length})`, icon: Backpack },
-                    { id: 'checkpoints', label: `Checkpoints (${bundle.checkpoints.length})`, icon: ClipboardCheck },
-                    { id: 'shopping', label: `Pre-Trip Shop (${bundle.shoppingItems.length})`, icon: ShoppingCart },
-                    { id: 'tasks', label: `Tasks (${bundle.tasks.length})`, icon: CheckCircle2 },
-                    { id: 'expenses', label: `Expenses (${bundle.expenses.length})`, icon: Wallet },
-                    { id: 'share', label: `Collaborate (${bundle.memberships.length + 1})`, icon: Users },
+                    { id: 'bags', label: `Bags (${journeyBags.length})`, icon: Backpack },
+                    { id: 'checkpoints', label: `Checkpoints (${journeyCheckpoints.length})`, icon: ClipboardCheck },
+                    { id: 'shopping', label: `Pre-Trip Shop (${journeyShopping.length})`, icon: ShoppingCart },
+                    { id: 'tasks', label: `Tasks (${journeyTasks.length})`, icon: CheckCircle2 },
+                    { id: 'expenses', label: `Expenses (${journeyExpenses.length})`, icon: Wallet },
+                    { id: 'privacy', label: 'E2EE Security Proof', icon: ShieldCheck },
                   ].map((m) => {
                     const Icon = m.icon;
                     const active = sidePanel === m.id;
@@ -702,18 +1053,34 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
                 </div>
               </div>
 
-              {/* Optional Active Secondary Panel */}
-              {sidePanel !== 'none' && (
+              {sidePanel === 'privacy' && (
+                <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-5 text-xs space-y-2">
+                  <div className="font-bold text-sm text-emerald-400 flex items-center gap-2">
+                    <ShieldCheck className="h-4 w-4" /> Zero-Knowledge E2EE Status
+                  </div>
+                  <p className="text-[var(--text-muted)]">
+                    • Cipher: <strong className="text-[var(--text-primary)]">AES-256-GCM</strong> | KDF: <strong className="text-[var(--text-primary)]">PBKDF2-HMAC-SHA256 (100,000 iterations)</strong><br />
+                    • Vault Version: <strong className="text-[var(--text-primary)]">v{vaultVersion ?? 1}</strong> | Salt stored: <code className="text-sky-400">{vaultSalt?.slice(0, 12)}...</code><br />
+                    • Every mutation is encrypted in your browser before calling <code className="text-sky-400">PUT /api/vault</code>. The server operator cannot read your data.
+                  </p>
+                </div>
+              )}
+
+              {sidePanel !== 'none' && sidePanel !== 'privacy' && (
                 <SecondaryModulePanel
                   panel={sidePanel}
-                  bundle={bundle}
-                  onReload={() => loadBundle(bundle.journey.id)}
-                  onInviteGenerated={(t) => setInviteLink(t)}
-                  inviteLink={inviteLink}
+                  journey={selectedJourney}
+                  snapshot={snapshot}
+                  bags={journeyBags}
+                  checkpoints={journeyCheckpoints}
+                  shopping={journeyShopping}
+                  tasks={journeyTasks}
+                  expenses={journeyExpenses}
+                  onSave={persistEncryptedSnapshot}
                 />
               )}
 
-              {/* Core 3-Checklist Switcher + Search */}
+              {/* Core 3-Checklist Switcher */}
               <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="inline-flex rounded-xl bg-[var(--bg-elevated)] p-1">
@@ -752,14 +1119,13 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
                   </div>
                 </div>
 
-                {/* Tab 1: Packing */}
                 {coreTab === 'packing' && (
                   <div className="space-y-3">
                     <form onSubmit={handleQuickAdd} className="flex gap-2">
                       <input
                         value={quickAddName}
                         onChange={(e) => setQuickAddName(e.target.value)}
-                        placeholder="Quick add item to pack from home (e.g., Power bank)..."
+                        placeholder="Quick add item to pack from home..."
                         className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm outline-none focus:border-sky-500"
                       />
                       <button
@@ -776,10 +1142,7 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
                       .map((item) => {
                         const d = computeInventory(item);
                         return (
-                          <div
-                            key={item.id}
-                            className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3"
-                          >
+                          <div key={item.id} className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3">
                             <div className="flex items-center gap-3 min-w-0">
                               <button
                                 onClick={() => mutateItem(item.id, 'toggle_outbound')}
@@ -799,14 +1162,7 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
                                     {item.name}
                                   </span>
                                   {item.priority === 'essential' && (
-                                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-red-500/15 text-red-400">
-                                      Essential
-                                    </span>
-                                  )}
-                                  {item.isLastMinute && (
-                                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400">
-                                      Last-minute
-                                    </span>
+                                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-red-500/15 text-red-400">Essential</span>
                                   )}
                                 </div>
                                 <div className="text-xs text-[var(--text-muted)]">
@@ -818,27 +1174,12 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
                             <div className="flex items-center gap-2 shrink-0">
                               {item.plannedQty > 1 && (
                                 <div className="flex items-center gap-1 text-xs">
-                                  <button
-                                    onClick={() => mutateItem(item.id, 'set_outbound_qty', { qty: Math.max(0, item.packedOutboundQty - 1) })}
-                                    className="px-2 py-1 rounded border border-[var(--border-subtle)]"
-                                  >
-                                    -
-                                  </button>
-                                  <span className="tabular-nums w-10 text-center">
-                                    {formatQty(item.packedOutboundQty)}/{formatQty(item.plannedQty)}
-                                  </span>
-                                  <button
-                                    onClick={() => mutateItem(item.id, 'set_outbound_qty', { qty: Math.min(item.plannedQty, item.packedOutboundQty + 1) })}
-                                    className="px-2 py-1 rounded border border-[var(--border-subtle)]"
-                                  >
-                                    +
-                                  </button>
+                                  <button onClick={() => mutateItem(item.id, 'set_outbound_qty', { qty: Math.max(0, item.packedOutboundQty - 1) })} className="px-2 py-1 rounded border border-[var(--border-subtle)]">-</button>
+                                  <span className="tabular-nums w-10 text-center">{formatQty(item.packedOutboundQty)}/{formatQty(item.plannedQty)}</span>
+                                  <button onClick={() => mutateItem(item.id, 'set_outbound_qty', { qty: Math.min(item.plannedQty, item.packedOutboundQty + 1) })} className="px-2 py-1 rounded border border-[var(--border-subtle)]">+</button>
                                 </div>
                               )}
-                              <button
-                                onClick={() => setActiveItemModal(item)}
-                                className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-xs font-semibold hover:bg-[var(--bg-surface)] cursor-pointer"
-                              >
+                              <button onClick={() => setActiveItemModal(item)} className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-xs font-semibold hover:bg-[var(--bg-surface)] cursor-pointer">
                                 Lifecycle
                               </button>
                             </div>
@@ -848,7 +1189,6 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
                   </div>
                 )}
 
-                {/* Tab 2: Acquired On-the-Go */}
                 {coreTab === 'acquired' && (
                   <div className="space-y-3">
                     <div className="flex justify-between items-center">
@@ -862,27 +1202,20 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
                         <ShoppingBag className="h-3.5 w-3.5" /> Add Acquired Item
                       </button>
                     </div>
-
                     {itemMetrics.acq
                       .filter((i) => !search || i.name.toLowerCase().includes(search.toLowerCase()))
                       .map((item) => {
                         const d = computeInventory(item);
                         return (
-                          <div
-                            key={item.id}
-                            className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3"
-                          >
+                          <div key={item.id} className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3">
                             <div>
                               <div className="font-semibold text-sm">{item.name}</div>
                               <div className="text-xs text-[var(--text-muted)]">
                                 {item.source} · Acquired {formatQty(item.acquiredQty, item.unit)} · Active {formatQty(d.availableActiveQty, item.unit)}
-                                {item.purchasePrice != null ? ` · ${item.currency ?? bundle.journey.currency} ${item.purchasePrice}` : ''}
+                                {item.purchasePrice != null ? ` · ${item.currency ?? selectedJourney.currency} ${item.purchasePrice}` : ''}
                               </div>
                             </div>
-                            <button
-                              onClick={() => setActiveItemModal(item)}
-                              className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-xs font-semibold hover:bg-[var(--bg-surface)]"
-                            >
+                            <button onClick={() => setActiveItemModal(item)} className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-xs font-semibold">
                               Consume / Manage
                             </button>
                           </div>
@@ -891,7 +1224,6 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
                   </div>
                 )}
 
-                {/* Tab 3: Auto-Generated Return Checklist */}
                 {coreTab === 'return' && (
                   <div className="space-y-4">
                     {(itemMetrics.lost.length > 0 || itemMetrics.lent.length > 0) && (
@@ -901,18 +1233,9 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
                         </div>
                         {[...new Set([...itemMetrics.lost, ...itemMetrics.lent])].map((item) => (
                           <div key={item.id} className="flex items-center justify-between text-xs">
-                            <span>
-                              {item.name} — {item.lostQty > 0 ? `Lost ${formatQty(item.lostQty, item.unit)} ` : ''}
-                              {item.lentQty > 0 ? `Lent ${formatQty(item.lentQty, item.unit)}` : ''}
-                            </span>
+                            <span>{item.name} — {item.lostQty > 0 ? `Lost ${formatQty(item.lostQty, item.unit)} ` : ''}{item.lentQty > 0 ? `Lent ${formatQty(item.lentQty, item.unit)}` : ''}</span>
                             <button
-                              onClick={() =>
-                                mutateItem(
-                                  item.id,
-                                  item.lostQty > 0 ? 'recovered' : 'recovered_from_borrower',
-                                  { delta: item.lostQty > 0 ? item.lostQty : item.lentQty },
-                                )
-                              }
+                              onClick={() => mutateItem(item.id, item.lostQty > 0 ? 'recovered' : 'recovered_from_borrower', { delta: item.lostQty > 0 ? item.lostQty : item.lentQty })}
                               className="text-emerald-400 font-semibold hover:underline"
                             >
                               {item.lostQty > 0 ? 'Mark Found' : 'Got Back'}
@@ -929,51 +1252,30 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
                         .map((item) => {
                           const d = computeInventory(item);
                           return (
-                            <div
-                              key={item.id}
-                              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3"
-                            >
+                            <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3">
                               <div>
                                 <div className="flex items-center gap-2">
-                                  <span className={`font-semibold text-sm ${d.isVerifiedHomeComplete ? 'line-through text-[var(--text-muted)]' : ''}`}>
-                                    {item.name}
-                                  </span>
-                                  <span className="text-xs font-bold tabular-nums text-sky-400">
-                                    {formatQty(d.returnChecklistQty, item.unit)}
-                                  </span>
+                                  <span className={`font-semibold text-sm ${d.isVerifiedHomeComplete ? 'line-through text-[var(--text-muted)]' : ''}`}>{item.name}</span>
+                                  <span className="text-xs font-bold tabular-nums text-sky-400">{formatQty(d.returnChecklistQty, item.unit)}</span>
                                 </div>
-                                <div className="text-xs text-[var(--text-muted)]">
-                                  {item.source === 'home' ? 'Taken from home' : `Acquired (${item.source})`} · {d.lifecycleLabel}
-                                </div>
+                                <div className="text-xs text-[var(--text-muted)]">{item.source === 'home' ? 'Taken from home' : `Acquired (${item.source})`} · {d.lifecycleLabel}</div>
                               </div>
-
                               <div className="flex items-center gap-2">
                                 <button
                                   onClick={() => mutateItem(item.id, 'toggle_return_packed')}
-                                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold cursor-pointer ${
-                                    d.isReturnFullyPacked
-                                      ? 'border-sky-500 bg-sky-500/15 text-sky-400'
-                                      : 'border-[var(--border-subtle)]'
-                                  }`}
+                                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold cursor-pointer ${d.isReturnFullyPacked ? 'border-sky-500 bg-sky-500/15 text-sky-400' : 'border-[var(--border-subtle)]'}`}
                                 >
                                   <PackageCheck className="h-3.5 w-3.5" />
                                   {d.isReturnFullyPacked ? 'Return Packed' : 'Pack Return'}
                                 </button>
                                 <button
                                   onClick={() => mutateItem(item.id, 'toggle_verified_home')}
-                                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold cursor-pointer ${
-                                    d.isVerifiedHomeComplete
-                                      ? 'border-emerald-500 bg-emerald-500/15 text-emerald-400'
-                                      : 'border-[var(--border-subtle)]'
-                                  }`}
+                                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold cursor-pointer ${d.isVerifiedHomeComplete ? 'border-emerald-500 bg-emerald-500/15 text-emerald-400' : 'border-[var(--border-subtle)]'}`}
                                 >
                                   <Home className="h-3.5 w-3.5" />
                                   {d.isVerifiedHomeComplete ? 'Verified Home' : 'Verify Home'}
                                 </button>
-                                <button
-                                  onClick={() => setActiveItemModal(item)}
-                                  className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs"
-                                >
+                                <button onClick={() => setActiveItemModal(item)} className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs">
                                   Manage
                                 </button>
                               </div>
@@ -984,23 +1286,11 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
 
                     {itemMetrics.depleted.length > 0 && (
                       <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2">
-                        <h3 className="text-xs font-bold text-[var(--text-muted)] uppercase">
-                          Consumed, Discarded & Cleared ({itemMetrics.depleted.length})
-                        </h3>
+                        <h3 className="text-xs font-bold text-[var(--text-muted)] uppercase">Consumed, Discarded & Cleared ({itemMetrics.depleted.length})</h3>
                         {itemMetrics.depleted.map((item) => (
-                          <div
-                            key={item.id}
-                            className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] px-3 py-2 text-xs text-[var(--text-muted)]"
-                          >
-                            <span>
-                              {item.name} — {computeInventory(item).lifecycleLabel}
-                            </span>
-                            <button
-                              onClick={() => setActiveItemModal(item)}
-                              className="text-sky-400 font-semibold hover:underline"
-                            >
-                              History / Undo
-                            </button>
+                          <div key={item.id} className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] px-3 py-2 text-xs text-[var(--text-muted)]">
+                            <span>{item.name} — {computeInventory(item).lifecycleLabel}</span>
+                            <button onClick={() => setActiveItemModal(item)} className="text-sky-400 font-semibold hover:underline">History / Undo</button>
                           </div>
                         ))}
                       </div>
@@ -1013,76 +1303,149 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
         </main>
       </div>
 
-      {/* Item Lifecycle Modal */}
-      {activeItemModal && bundle && (
+      {activeItemModal && selectedJourney && (
         <ItemLifecycleModal
           item={activeItemModal}
-          events={bundle.events.filter((e) => e.journeyItemId === activeItemModal.id)}
-          bags={bundle.bags}
+          events={journeyEvents.filter((e) => e.journeyItemId === activeItemModal.id)}
+          bags={journeyBags}
           onClose={() => setActiveItemModal(null)}
           onAction={(action, extra) => mutateItem(activeItemModal.id, action, extra)}
           onDelete={async () => {
-            await fetch(`/api/journeys/${bundle.journey.id}/items?itemId=${activeItemModal.id}`, {
-              method: 'DELETE',
+            await persistEncryptedSnapshot({
+              ...snapshot,
+              journeyItems: snapshot.journeyItems.filter((i) => i.id !== activeItemModal.id),
             });
             setActiveItemModal(null);
-            await loadBundle(bundle.journey.id);
           }}
           onAllocateBag={async (bagId, quantity) => {
-            await fetch(`/api/journeys/${bundle.journey.id}/modules`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ module: 'allocate_bag', itemId: activeItemModal.id, bagId, quantity }),
+            await persistEncryptedSnapshot({
+              ...snapshot,
+              itemAllocations: [
+                ...snapshot.itemAllocations.filter((a) => !(a.journeyItemId === activeItemModal.id && a.bagId === bagId)),
+                { id: crypto.randomUUID(), journeyItemId: activeItemModal.id, bagId, quantity },
+              ],
             });
-            await loadBundle(bundle.journey.id);
             showToast('Updated bag assignment');
           }}
         />
       )}
 
-      {/* New Journey Modal */}
       {showNewTrip && (
         <NewJourneyModal
           onClose={() => setShowNewTrip(false)}
-          onCreated={async (id) => {
+          onCreated={async (newJ) => {
             setShowNewTrip(false);
-            await loadJourneys();
-            setSelectedJourneyId(id);
+            await persistEncryptedSnapshot({
+              ...snapshot,
+              journeys: [newJ, ...snapshot.journeys],
+            });
+            setSelectedJourneyId(newJ.id);
           }}
         />
       )}
 
-      {/* On-the-Go Acquisition Modal */}
-      {showAcquireModal && bundle && (
+      {showAcquireModal && selectedJourney && (
         <AcquireItemModal
-          currency={bundle.journey.currency}
+          currency={selectedJourney.currency}
           onClose={() => setShowAcquireModal(false)}
           onSave={async (payload) => {
-            await fetch(`/api/journeys/${bundle.journey.id}/items`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ mode: 'on_the_go', ...payload }),
-            });
+            const now = new Date().toISOString();
+            const itemId = crypto.randomUUID();
+            const qty = Number(payload.quantity) || 1;
+            const newItem: JourneyItemRow = {
+              id: itemId,
+              journeyId: selectedJourney.id,
+              name: String(payload.name),
+              categoryId: 'cat_souvenirs',
+              unit: String(payload.unit ?? 'pieces'),
+              itemType: payload.returnRequirement === 'not_required' ? 'consumable' : 'reusable',
+              priority: 'normal',
+              source: String(payload.source ?? 'purchased'),
+              returnRequirement: String(payload.returnRequirement ?? 'must_return'),
+              ownerType: payload.source === 'borrowed' ? 'other' : 'self',
+              isLastMinute: false,
+              plannedQty: 0,
+              packedOutboundQty: 0,
+              acquiredQty: qty,
+              consumedQty: 0,
+              discardedQty: 0,
+              giftedQty: 0,
+              leftBehindQty: 0,
+              returnedToOwnerQty: 0,
+              lostQty: 0,
+              damagedQty: 0,
+              lentQty: 0,
+              packedReturnQty: 0,
+              verifiedHomeQty: 0,
+              purchasePrice: payload.purchasePrice != null ? Number(payload.purchasePrice) : null,
+              currency: String(payload.currency ?? selectedJourney.currency),
+              createdAt: now,
+              updatedAt: now,
+            };
+            const nextExpenses =
+              payload.recordExpense && Number(payload.purchasePrice) > 0
+                ? [
+                    ...snapshot.expenses,
+                    {
+                      id: crypto.randomUUID(),
+                      journeyId: selectedJourney.id,
+                      title: newItem.name,
+                      category: 'Shopping',
+                      phase: 'during_travel',
+                      amount: Number(payload.purchasePrice),
+                      currency: newItem.currency ?? selectedJourney.currency,
+                      spentAt: now,
+                    },
+                  ]
+                : snapshot.expenses;
             setShowAcquireModal(false);
-            await loadBundle(bundle.journey.id);
-            await loadJourneys();
+            await persistEncryptedSnapshot({
+              ...snapshot,
+              journeyItems: [...snapshot.journeyItems, newItem],
+              expenses: nextExpenses,
+            });
           }}
         />
       )}
 
-      {/* Bulk Paste Modal */}
-      {showBulkModal && bundle && (
+      {showBulkModal && selectedJourney && (
         <BulkPasteModal
           onClose={() => setShowBulkModal(false)}
           onSubmit={async (items) => {
-            await fetch(`/api/journeys/${bundle.journey.id}/items`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ mode: 'bulk_packing', items }),
-            });
+            const now = new Date().toISOString();
+            const added: JourneyItemRow[] = items.map((it) => ({
+              id: crypto.randomUUID(),
+              journeyId: selectedJourney.id,
+              name: it.name,
+              categoryId: it.categoryId,
+              unit: it.unit,
+              itemType: 'reusable',
+              priority: 'normal',
+              source: 'home',
+              returnRequirement: 'must_return',
+              ownerType: 'self',
+              isLastMinute: false,
+              plannedQty: it.quantity,
+              packedOutboundQty: 0,
+              acquiredQty: 0,
+              consumedQty: 0,
+              discardedQty: 0,
+              giftedQty: 0,
+              leftBehindQty: 0,
+              returnedToOwnerQty: 0,
+              lostQty: 0,
+              damagedQty: 0,
+              lentQty: 0,
+              packedReturnQty: 0,
+              verifiedHomeQty: 0,
+              createdAt: now,
+              updatedAt: now,
+            }));
             setShowBulkModal(false);
-            await loadBundle(bundle.journey.id);
-            await loadJourneys();
+            await persistEncryptedSnapshot({
+              ...snapshot,
+              journeyItems: [...snapshot.journeyItems, ...added],
+            });
           }}
         />
       )}
@@ -1096,38 +1459,29 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
   );
 }
 
-// ----------------------------------------------------------------------------
-// SECONDARY MODULE PANELS (Bags, Checkpoints, Shopping, Tasks, Expenses, Share)
-// ----------------------------------------------------------------------------
 function SecondaryModulePanel({
   panel,
-  bundle,
-  onReload,
-  onInviteGenerated,
-  inviteLink,
+  journey,
+  snapshot,
+  bags,
+  checkpoints,
+  shopping,
+  tasks,
+  expenses,
+  onSave,
 }: {
-  panel: 'bags' | 'checkpoints' | 'shopping' | 'tasks' | 'expenses' | 'share';
-  bundle: JourneyBundle;
-  onReload: () => Promise<void>;
-  onInviteGenerated: (token: string) => void;
-  inviteLink: string | null;
+  panel: 'bags' | 'checkpoints' | 'shopping' | 'tasks' | 'expenses';
+  journey: JourneyRow;
+  snapshot: EncryptedVaultSnapshot;
+  bags: BagRow[];
+  checkpoints: CheckpointRow[];
+  shopping: ShoppingRow[];
+  tasks: TaskRow[];
+  expenses: ExpenseRow[];
+  onSave: (next: EncryptedVaultSnapshot) => Promise<void>;
 }) {
   const [textA, setTextA] = useState('');
-  const [textB, setTextB] = useState('');
   const [numA, setNumA] = useState('');
-  const [inviteRole, setInviteRole] = useState('contributor');
-
-  async function postModule(body: Record<string, unknown>) {
-    await fetch(`/api/journeys/${bundle.journey.id}/modules`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    setTextA('');
-    setTextB('');
-    setNumA('');
-    await onReload();
-  }
 
   return (
     <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4">
@@ -1137,20 +1491,29 @@ function SecondaryModulePanel({
           <div className="flex flex-wrap gap-2">
             <input value={textA} onChange={(e) => setTextA(e.target.value)} placeholder="Bag name (e.g., Suitcase)" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs" />
             <input value={numA} onChange={(e) => setNumA(e.target.value)} type="number" placeholder="Max kg (optional)" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs w-36" />
-            <button onClick={() => textA.trim() && postModule({ module: 'bag', name: textA, maxWeightGrams: numA ? Number(numA) * 1000 : null })} className="rounded-xl bg-sky-500 text-slate-950 font-semibold px-3 py-1.5 text-xs">
+            <button
+              onClick={() => {
+                if (!textA.trim()) return;
+                const id = crypto.randomUUID();
+                onSave({
+                  ...snapshot,
+                  bags: [...snapshot.bags, { id, journeyId: journey.id, name: textA.trim(), bagType: 'Backpack', maxWeightGrams: numA ? Number(numA) * 1000 : null, isCabin: true, status: 'ok', qrToken: `TC-BAG-${id}` }],
+                });
+                setTextA('');
+                setNumA('');
+              }}
+              className="rounded-xl bg-sky-500 text-slate-950 font-semibold px-3 py-1.5 text-xs"
+            >
               Add Bag
             </button>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {bundle.bags.map((b) => {
-              const allocs = bundle.allocations.filter((a) => a.bagId === b.id);
-              return (
-                <div key={b.id} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3 text-xs">
-                  <div className="font-bold">{b.name}</div>
-                  <div className="text-[var(--text-muted)]">{b.bagType} · {allocs.length} item allocation(s)</div>
-                </div>
-              );
-            })}
+            {bags.map((b) => (
+              <div key={b.id} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3 text-xs">
+                <div className="font-bold">{b.name}</div>
+                <div className="text-[var(--text-muted)]">{b.bagType}</div>
+              </div>
+            ))}
           </div>
         </>
       )}
@@ -1160,44 +1523,63 @@ function SecondaryModulePanel({
           <h3 className="font-bold text-sm">Multi-Destination Checkpoints</h3>
           <div className="flex flex-wrap gap-2">
             <input value={textA} onChange={(e) => setTextA(e.target.value)} placeholder="e.g., Checking out of Delhi hotel" className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs" />
-            <button onClick={() => textA.trim() && postModule({ module: 'checkpoint', name: textA })} className="rounded-xl bg-sky-500 text-slate-950 font-semibold px-3 py-1.5 text-xs">
+            <button
+              onClick={() => {
+                if (!textA.trim()) return;
+                const cpId = crypto.randomUUID();
+                const active = snapshot.journeyItems.filter((i) => i.journeyId === journey.id && computeInventory(i).availableActiveQty > 1e-6);
+                const verifs: VerificationRow[] = active.map((i) => ({
+                  id: crypto.randomUUID(),
+                  checkpointId: cpId,
+                  journeyItemId: i.id,
+                  itemNameSnapshot: i.name,
+                  expectedQtySnapshot: computeInventory(i).availableActiveQty,
+                  status: 'pending',
+                }));
+                onSave({
+                  ...snapshot,
+                  checkpoints: [...snapshot.checkpoints, { id: cpId, journeyId: journey.id, name: textA.trim(), totalExpectedItemsSnapshot: verifs.length, verifiedItemsSnapshot: 0, missingItemsSnapshot: 0 }],
+                  checkpointVerifications: [...snapshot.checkpointVerifications, ...verifs],
+                });
+                setTextA('');
+              }}
+              className="rounded-xl bg-sky-500 text-slate-950 font-semibold px-3 py-1.5 text-xs"
+            >
               Create Checkpoint
             </button>
           </div>
-          <div className="space-y-3">
-            {bundle.checkpoints.map((cp) => {
-              const verifs = bundle.checkpointVerifications.filter((v) => v.checkpointId === cp.id);
-              return (
-                <div key={cp.id} className="rounded-xl border border-[var(--border-subtle)] p-3 space-y-2">
-                  <div className="flex items-center justify-between text-xs font-bold">
-                    <span>{cp.name}</span>
-                    <span>{cp.verifiedItemsSnapshot ?? 0}/{cp.totalExpectedItemsSnapshot ?? verifs.length} verified</span>
-                  </div>
-                  <div className="space-y-1">
-                    {verifs.map((v) => (
-                      <div key={v.id} className="flex items-center justify-between text-xs">
-                        <span>{v.itemNameSnapshot} ({formatQty(v.expectedQtySnapshot)})</span>
-                        <div className="flex gap-1">
-                          {(['verified', 'missing', 'pending'] as const).map((st) => (
-                            <button
-                              key={st}
-                              disabled={Boolean(cp.completedAt)}
-                              onClick={() => postModule({ module: 'checkpoint_verify', verificationId: v.id, status: st })}
-                              className={`px-2 py-0.5 rounded border text-[11px] ${
-                                v.status === st ? 'border-sky-500 bg-sky-500/20 text-sky-400 font-bold' : 'border-[var(--border-subtle)]'
-                              }`}
-                            >
-                              {st}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
+          {checkpoints.map((cp) => {
+            const verifs = snapshot.checkpointVerifications.filter((v) => v.checkpointId === cp.id);
+            return (
+              <div key={cp.id} className="rounded-xl border border-[var(--border-subtle)] p-3 space-y-2">
+                <div className="flex justify-between text-xs font-bold">
+                  <span>{cp.name}</span>
+                  <span>{verifs.filter((v) => v.status === 'verified').length}/{verifs.length} verified</span>
                 </div>
-              );
-            })}
-          </div>
+                {verifs.map((v) => (
+                  <div key={v.id} className="flex justify-between text-xs">
+                    <span>{v.itemNameSnapshot} ({formatQty(v.expectedQtySnapshot)})</span>
+                    <div className="flex gap-1">
+                      {(['verified', 'missing', 'pending'] as const).map((st) => (
+                        <button
+                          key={st}
+                          onClick={() =>
+                            onSave({
+                              ...snapshot,
+                              checkpointVerifications: snapshot.checkpointVerifications.map((x) => (x.id === v.id ? { ...x, status: st } : x)),
+                            })
+                          }
+                          className={`px-2 py-0.5 rounded border text-[11px] ${v.status === st ? 'border-sky-500 bg-sky-500/20 text-sky-400 font-bold' : 'border-[var(--border-subtle)]'}`}
+                        >
+                          {st}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            );
+          })}
         </>
       )}
 
@@ -1206,18 +1588,59 @@ function SecondaryModulePanel({
           <h3 className="font-bold text-sm">Pre-Travel Shopping List</h3>
           <div className="flex gap-2">
             <input value={textA} onChange={(e) => setTextA(e.target.value)} placeholder="Item to buy before trip..." className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs" />
-            <button onClick={() => textA.trim() && postModule({ module: 'shopping', name: textA })} className="rounded-xl bg-sky-500 text-slate-950 font-semibold px-3 py-1.5 text-xs">
+            <button
+              onClick={() => {
+                if (!textA.trim()) return;
+                onSave({
+                  ...snapshot,
+                  shoppingItems: [...snapshot.shoppingItems, { id: crypto.randomUUID(), journeyId: journey.id, name: textA.trim(), quantity: 1, unit: 'pieces', isPurchased: false, movedToPacking: false }],
+                });
+                setTextA('');
+              }}
+              className="rounded-xl bg-sky-500 text-slate-950 font-semibold px-3 py-1.5 text-xs"
+            >
               Add
             </button>
           </div>
-          {bundle.shoppingItems.map((s) => (
+          {shopping.map((s) => (
             <div key={s.id} className="flex items-center justify-between text-xs border-b border-[var(--border-subtle)] py-2">
-              <span className={s.isPurchased ? 'line-through text-[var(--text-muted)]' : ''}>
-                {s.name} ({formatQty(s.quantity, s.unit)})
-              </span>
+              <span className={s.isPurchased ? 'line-through text-[var(--text-muted)]' : ''}>{s.name} ({formatQty(s.quantity, s.unit)})</span>
               {!s.isPurchased && (
                 <button
-                  onClick={() => postModule({ module: 'shopping_purchase', shoppingItemId: s.id, moveToPacking: true })}
+                  onClick={() => {
+                    const newItemId = crypto.randomUUID();
+                    const packingItem: JourneyItemRow = {
+                      id: newItemId,
+                      journeyId: journey.id,
+                      name: s.name,
+                      categoryId: 'cat_misc',
+                      unit: s.unit,
+                      itemType: 'reusable',
+                      priority: 'normal',
+                      source: 'home',
+                      returnRequirement: 'must_return',
+                      ownerType: 'self',
+                      isLastMinute: false,
+                      plannedQty: s.quantity,
+                      packedOutboundQty: 0,
+                      acquiredQty: 0,
+                      consumedQty: 0,
+                      discardedQty: 0,
+                      giftedQty: 0,
+                      leftBehindQty: 0,
+                      returnedToOwnerQty: 0,
+                      lostQty: 0,
+                      damagedQty: 0,
+                      lentQty: 0,
+                      packedReturnQty: 0,
+                      verifiedHomeQty: 0,
+                    };
+                    onSave({
+                      ...snapshot,
+                      shoppingItems: snapshot.shoppingItems.map((x) => (x.id === s.id ? { ...x, isPurchased: true, movedToPacking: true, linkedJourneyItemId: newItemId } : x)),
+                      journeyItems: [...snapshot.journeyItems, packingItem],
+                    });
+                  }}
                   className="text-emerald-400 font-semibold hover:underline"
                 >
                   Mark Bought & Move to Packing
@@ -1233,13 +1656,32 @@ function SecondaryModulePanel({
           <h3 className="font-bold text-sm">Pre-Departure & Post-Travel Tasks</h3>
           <div className="flex gap-2">
             <input value={textA} onChange={(e) => setTextA(e.target.value)} placeholder="e.g., Download offline maps..." className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs" />
-            <button onClick={() => textA.trim() && postModule({ module: 'task', title: textA })} className="rounded-xl bg-sky-500 text-slate-950 font-semibold px-3 py-1.5 text-xs">
+            <button
+              onClick={() => {
+                if (!textA.trim()) return;
+                onSave({
+                  ...snapshot,
+                  journeyTasks: [...snapshot.journeyTasks, { id: crypto.randomUUID(), journeyId: journey.id, title: textA.trim(), phase: 'pre_departure', isCompleted: false }],
+                });
+                setTextA('');
+              }}
+              className="rounded-xl bg-sky-500 text-slate-950 font-semibold px-3 py-1.5 text-xs"
+            >
               Add Task
             </button>
           </div>
-          {bundle.tasks.map((t) => (
+          {tasks.map((t) => (
             <label key={t.id} className="flex items-center gap-2 text-xs py-1 cursor-pointer">
-              <input type="checkbox" checked={t.isCompleted} onChange={() => postModule({ module: 'task_toggle', taskId: t.id })} />
+              <input
+                type="checkbox"
+                checked={t.isCompleted}
+                onChange={() =>
+                  onSave({
+                    ...snapshot,
+                    journeyTasks: snapshot.journeyTasks.map((x) => (x.id === t.id ? { ...x, isCompleted: !x.isCompleted } : x)),
+                  })
+                }
+              />
               <span className={t.isCompleted ? 'line-through text-[var(--text-muted)]' : ''}>{t.title}</span>
             </label>
           ))}
@@ -1249,17 +1691,27 @@ function SecondaryModulePanel({
       {panel === 'expenses' && (
         <>
           <h3 className="font-bold text-sm">
-            Trip Expenses (Total: {bundle.journey.currency}{' '}
-            {bundle.expenses.reduce((s, e) => s + e.amount, 0).toFixed(2)})
+            Trip Expenses (Total: {journey.currency} {expenses.reduce((s, e) => s + e.amount, 0).toFixed(2)})
           </h3>
           <div className="flex flex-wrap gap-2">
             <input value={textA} onChange={(e) => setTextA(e.target.value)} placeholder="Expense title" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs" />
             <input value={numA} onChange={(e) => setNumA(e.target.value)} type="number" placeholder="Amount" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs w-28" />
-            <button onClick={() => textA.trim() && Number(numA) > 0 && postModule({ module: 'expense', title: textA, amount: Number(numA), currency: bundle.journey.currency })} className="rounded-xl bg-sky-500 text-slate-950 font-semibold px-3 py-1.5 text-xs">
+            <button
+              onClick={() => {
+                if (!textA.trim() || !(Number(numA) > 0)) return;
+                onSave({
+                  ...snapshot,
+                  expenses: [...snapshot.expenses, { id: crypto.randomUUID(), journeyId: journey.id, title: textA.trim(), category: 'Shopping', phase: 'during_travel', amount: Number(numA), currency: journey.currency, spentAt: new Date().toISOString() }],
+                });
+                setTextA('');
+                setNumA('');
+              }}
+              className="rounded-xl bg-sky-500 text-slate-950 font-semibold px-3 py-1.5 text-xs"
+            >
               Record
             </button>
           </div>
-          {bundle.expenses.map((e) => (
+          {expenses.map((e) => (
             <div key={e.id} className="flex justify-between text-xs border-b border-[var(--border-subtle)] py-1.5">
               <span>{e.title} ({e.category})</span>
               <span className="font-bold tabular-nums">{e.currency} {e.amount.toFixed(2)}</span>
@@ -1267,49 +1719,10 @@ function SecondaryModulePanel({
           ))}
         </>
       )}
-
-      {panel === 'share' && (
-        <>
-          <h3 className="font-bold text-sm">Collaborative Trip Access</h3>
-          <div className="flex flex-wrap gap-2">
-            <input value={textB} onChange={(e) => setTextB(e.target.value)} placeholder="Restrict to email (optional)" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs" />
-            <select value={inviteRole} onChange={(e) => setInviteRole(e.target.value)} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs">
-              <option value="contributor">Contributor</option>
-              <option value="admin">Admin</option>
-              <option value="viewer">Read-only Viewer</option>
-            </select>
-            <button
-              onClick={async () => {
-                const res = await fetch(`/api/journeys/${bundle.journey.id}/modules`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ module: 'invite', role: inviteRole, email: textB || null }),
-                });
-                const data = await res.json();
-                if (data.token) onInviteGenerated(data.token);
-              }}
-              className="inline-flex items-center gap-1 rounded-xl bg-sky-500 text-slate-950 font-semibold px-3 py-1.5 text-xs"
-            >
-              <Share2 className="h-3.5 w-3.5" /> Create 7-Day Invite Token
-            </button>
-          </div>
-          {inviteLink && (
-            <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-2.5 text-xs">
-              Share this invite token: <code className="font-mono font-bold select-all">{inviteLink}</code>
-            </div>
-          )}
-          <div className="text-xs text-[var(--text-muted)]">
-            Members: {bundle.memberships.map((m) => `${m.name} (${m.role})`).join(', ') || 'Only you'}
-          </div>
-        </>
-      )}
     </div>
   );
 }
 
-// ----------------------------------------------------------------------------
-// MODALS
-// ----------------------------------------------------------------------------
 function ItemLifecycleModal({
   item,
   events,
@@ -1346,20 +1759,8 @@ function ItemLifecycleModal({
         </div>
 
         <div className="grid grid-cols-2 gap-2">
-          <input
-            type="number"
-            step="any"
-            value={qty}
-            onChange={(e) => setQty(e.target.value)}
-            placeholder="Qty"
-            className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs"
-          />
-          <input
-            value={person}
-            onChange={(e) => setPerson(e.target.value)}
-            placeholder="Person (for lend)"
-            className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs"
-          />
+          <input type="number" step="any" value={qty} onChange={(e) => setQty(e.target.value)} placeholder="Qty" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs" />
+          <input value={person} onChange={(e) => setPerson(e.target.value)} placeholder="Person (for lend)" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs" />
         </div>
 
         <div className="flex flex-wrap gap-1.5">
@@ -1387,21 +1788,10 @@ function ItemLifecycleModal({
 
         {bags.length > 0 && (
           <div className="flex gap-2 items-center pt-2 border-t border-[var(--border-subtle)]">
-            <select
-              value={bagId}
-              onChange={(e) => setBagId(e.target.value)}
-              className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
-            >
-              {bags.map((b) => (
-                <option key={b.id} value={b.id}>{b.name}</option>
-              ))}
+            <select value={bagId} onChange={(e) => setBagId(e.target.value)} className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs">
+              {bags.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
             </select>
-            <button
-              onClick={() => bagId && onAllocateBag(bagId, Number(qty) || 1)}
-              className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-semibold"
-            >
-              Assign to Bag
-            </button>
+            <button onClick={() => bagId && onAllocateBag(bagId, Number(qty) || 1)} className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-semibold">Assign to Bag</button>
           </div>
         )}
 
@@ -1409,14 +1799,9 @@ function ItemLifecycleModal({
           <div className="text-xs font-bold">Audit History</div>
           {events.map((ev) => (
             <div key={ev.id} className="flex items-center justify-between text-xs text-[var(--text-muted)]">
-              <span className={ev.isReversed ? 'line-through' : ''}>
-                {ev.note ?? ev.eventType} {ev.actorName ? `· ${ev.actorName}` : ''}
-              </span>
+              <span className={ev.isReversed ? 'line-through' : ''}>{ev.note ?? ev.eventType}</span>
               {!ev.isReversed && ev.eventType !== 'created' && ev.eventType !== 'undo' && (
-                <button
-                  onClick={() => onAction('undo_event', { eventId: ev.id })}
-                  className="inline-flex items-center gap-1 text-sky-400 hover:underline"
-                >
+                <button onClick={() => onAction('undo_event', { eventId: ev.id })} className="inline-flex items-center gap-1 text-sky-400 hover:underline">
                   <Undo2 className="h-3 w-3" /> Undo
                 </button>
               )}
@@ -1434,39 +1819,38 @@ function ItemLifecycleModal({
   );
 }
 
-function NewJourneyModal({ onClose, onCreated }: { onClose: () => void; onCreated: (id: string) => void }) {
+function NewJourneyModal({ onClose, onCreated }: { onClose: () => void; onCreated: (j: JourneyRow) => Promise<void> }) {
   const [name, setName] = useState('');
   const [tripType, setTripType] = useState('iv_tour');
   const [startAt, setStartAt] = useState(new Date().toISOString().slice(0, 10));
   const [returnAt, setReturnAt] = useState('');
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!name.trim()) return;
-    const res = await fetch('/api/journeys', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: name.trim(),
-        tripType,
-        startAt,
-        expectedReturnAt: returnAt || null,
-        status: 'upcoming',
-      }),
-    });
-    const data = await res.json();
-    if (res.ok && data.journey) onCreated(data.journey.id);
-  }
-
   return (
     <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
-      <form onSubmit={submit} className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!name.trim()) return;
+          const now = new Date().toISOString();
+          onCreated({
+            id: crypto.randomUUID(),
+            name: name.trim(),
+            tripType,
+            status: 'upcoming',
+            startAt: new Date(startAt).toISOString(),
+            expectedReturnAt: returnAt ? new Date(returnAt).toISOString() : null,
+            currency: 'INR',
+            expenseTrackingEnabled: true,
+            createdAt: now,
+            updatedAt: now,
+          });
+        }}
+        className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3"
+      >
         <h3 className="font-bold text-lg">Create New Journey</h3>
         <input required value={name} onChange={(e) => setName(e.target.value)} placeholder="Trip name (e.g., North India IV)" className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-sm" />
         <select value={tripType} onChange={(e) => setTripType(e.target.value)} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-sm">
-          {TRIP_TYPES.map((t) => (
-            <option key={t.key} value={t.key}>{t.label}</option>
-          ))}
+          {TRIP_TYPES.map((t) => <option key={t.key} value={t.key}>{t.label}</option>)}
         </select>
         <div className="grid grid-cols-2 gap-2">
           <input type="date" value={startAt} onChange={(e) => setStartAt(e.target.value)} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs" />
@@ -1504,9 +1888,7 @@ function AcquireItemModal({
         <h3 className="font-bold text-lg">Acquired On-the-Go</h3>
         <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Item name *" className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-sm" />
         <select value={source} onChange={(e) => setSource(e.target.value)} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-sm">
-          {ACQUISITION_SOURCES.map((s) => (
-            <option key={s.key} value={s.key}>{s.label}</option>
-          ))}
+          {ACQUISITION_SOURCES.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
         </select>
         <div className="grid grid-cols-3 gap-2">
           <input type="number" step="any" value={quantity} onChange={(e) => setQuantity(e.target.value)} placeholder="Qty" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs" />
@@ -1529,16 +1911,7 @@ function AcquireItemModal({
           <button
             onClick={() =>
               name.trim() &&
-              onSave({
-                name: name.trim(),
-                source,
-                quantity: Number(quantity) || 1,
-                unit,
-                purchasePrice: price ? Number(price) : null,
-                currency,
-                returnRequirement,
-                recordExpense,
-              })
+              onSave({ name: name.trim(), source, quantity: Number(quantity) || 1, unit, purchasePrice: price ? Number(price) : null, currency, returnRequirement, recordExpense })
             }
             className="px-4 py-1.5 text-xs rounded-lg bg-sky-500 text-slate-950 font-semibold"
           >
@@ -1566,12 +1939,7 @@ function BulkPasteModal({
       .map((line) => {
         const m = line.match(/^(\d+(?:\.\d+)?)\s*(?:x\s*)?(?:(pieces|pairs|packets|bottles|kg|g|ml|l|sets)\s+(?:of\s+)?)?(.+)$/i);
         if (m) {
-          return {
-            name: m[3].trim(),
-            quantity: Number(m[1]) || 1,
-            unit: m[2]?.toLowerCase() ?? 'pieces',
-            categoryId: DEFAULT_CATEGORIES[17].id,
-          };
+          return { name: m[3].trim(), quantity: Number(m[1]) || 1, unit: m[2]?.toLowerCase() ?? 'pieces', categoryId: DEFAULT_CATEGORIES[17].id };
         }
         return { name: line, quantity: 1, unit: 'pieces', categoryId: DEFAULT_CATEGORIES[17].id };
       });
@@ -1581,21 +1949,11 @@ function BulkPasteModal({
     <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
       <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
         <h3 className="font-bold text-lg">Bulk Paste Packing Items</h3>
-        <textarea
-          rows={6}
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          placeholder={'3 T-shirts\n2 pairs of jeans\n1 power bank\n5 pairs of socks'}
-          className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 text-xs"
-        />
+        <textarea rows={6} value={text} onChange={(e) => setText(e.target.value)} placeholder={'3 T-shirts\n2 pairs of jeans\n1 power bank\n5 pairs of socks'} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 text-xs" />
         <p className="text-xs text-[var(--text-muted)]">Detected {parsed.length} item(s).</p>
         <div className="flex justify-end gap-2">
           <button onClick={onClose} className="px-3 py-1.5 text-xs rounded-lg border border-[var(--border-subtle)]">Cancel</button>
-          <button
-            disabled={parsed.length === 0}
-            onClick={() => onSubmit(parsed)}
-            className="px-4 py-1.5 text-xs rounded-lg bg-sky-500 text-slate-950 font-semibold disabled:opacity-50"
-          >
+          <button disabled={parsed.length === 0} onClick={() => onSubmit(parsed)} className="px-4 py-1.5 text-xs rounded-lg bg-sky-500 text-slate-950 font-semibold disabled:opacity-50">
             Add {parsed.length} Items
           </button>
         </div>

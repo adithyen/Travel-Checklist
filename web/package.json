@@ -1,6 +1,6 @@
 {
-  "name": "travel-checklist-web",
-  "version": "1.0.0",
+  "name": "repack-web",
+  "version": "1.0.1",
   "private": true,
   "scripts": {
     "dev": "next dev",

@@ -14,7 +14,16 @@ export async function POST(req: NextRequest) {
     }
 
     const [user] = await db.select().from(users).where(eq(users.email, email));
-    if (!user || !(await verifyPassword(password, user.passwordHash))) {
+    if (!user) {
+      return NextResponse.json({ error: 'Invalid email or password.' }, { status: 401 });
+    }
+    if (!user.passwordHash) {
+      return NextResponse.json(
+        { error: 'This account uses Sign in with Google. Please tap Continue with Google.' },
+        { status: 400 },
+      );
+    }
+    if (!(await verifyPassword(password, user.passwordHash))) {
       return NextResponse.json({ error: 'Invalid email or password.' }, { status: 401 });
     }
 

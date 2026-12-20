@@ -1,7 +1,7 @@
 name: travel_checklist
-description: "Offline-first travel checklist and complete belongings lifecycle manager."
+description: "Repack — Offline-first & Zero-Knowledge E2EE travel checklist and belongings lifecycle manager."
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.0.1+2
 
 environment:
   sdk: ^3.12.0
@@ -18,6 +18,8 @@ dependencies:
   uuid: ^4.5.1
   intl: ^0.20.2
   http: ^1.3.0
+  cryptography: ^2.7.0
+  flutter_web_auth_2: ^4.1.0
   shared_preferences: ^2.5.2
   flutter_local_notifications: ^19.0.0
   timezone: ^0.10.0
@@ -38,3 +40,5 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/repack_logo.png

@@ -25,11 +25,13 @@ export async function POST(req: NextRequest) {
 
     const id = crypto.randomUUID();
     const passwordHash = await hashPassword(password);
+    const e2eeSalt = crypto.randomBytes(16).toString('base64');
     await db.insert(users).values({
       id,
       email,
       name: name || 'Traveler',
       passwordHash,
+      e2eeSalt,
     });
 
     const token = await signAuthToken({ userId: id, email, name: name || 'Traveler' });

@@ -2,9 +2,9 @@ import type { Metadata } from 'next';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'Travel Checklist — Belongings & Journey Lifecycle',
+  title: 'Repack — Zero-Knowledge E2EE Travel Belongings Manager',
   description:
-    'Synchronized travel packing, on-the-go acquisitions, consumables tracking, checkpoints, and return verification backed by Neon PostgreSQL.',
+    'Pack from home, track on-the-go purchases and consumables, and verify everything safely back home with client-side AES-256-GCM end-to-end encryption.',
   manifest: '/manifest.json',
 };
 

@@ -13,8 +13,26 @@ export const users = pgTable('users', {
   id: text('id').primaryKey(),
   email: text('email').notNull().unique(),
   name: text('name').notNull(),
-  passwordHash: text('password_hash').notNull(),
+  passwordHash: text('password_hash'),
+  googleSub: text('google_sub').unique(),
+  avatarUrl: text('avatar_url'),
+  e2eeSalt: text('e2ee_salt'),
+  e2eeVerifier: text('e2ee_verifier'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const encryptedVaults = pgTable('encrypted_vaults', {
+  id: text('id').primaryKey(),
+  userId: text('user_id')
+    .notNull()
+    .unique()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  iv: text('iv').notNull(),
+  ciphertext: text('ciphertext').notNull(),
+  alg: text('alg').notNull().default('AES-256-GCM'),
+  kdf: text('kdf').notNull().default('PBKDF2-SHA256-100000'),
+  version: integer('version').notNull().default(1),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 

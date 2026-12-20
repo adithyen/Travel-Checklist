@@ -35,7 +35,7 @@ class _TravelChecklistAppState extends ConsumerState<TravelChecklistApp> {
     final needsPin = settings.appPinCode != null && !_unlocked;
 
     return MaterialApp(
-      title: 'Travel Checklist',
+      title: 'Repack',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.light(),
       darkTheme: AppTheme.dark(),

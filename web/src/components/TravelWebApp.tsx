@@ -678,7 +678,7 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
               <img src="/repack-logo.png" alt="Repack logo" className="h-14 w-14 object-contain" />
               <div>
                 <h1 className="text-xl font-bold tracking-tight">Repack</h1>
-                <p className="text-xs text-[var(--text-muted)]">v1.0.4 · Zero-Knowledge Travel Checklists</p>
+                <p className="text-xs text-[var(--text-muted)]">v1.0.5 · Zero-Knowledge Travel Checklists</p>
               </div>
             </div>
             <button
@@ -1634,11 +1634,28 @@ function SecondaryModulePanel({
     );
     const bSet = new Set(bagIds ?? []);
     const iSet = new Set(itemIds ?? []);
-    if (bSet.size === 0 && iSet.size === 0) return active;
-    const bagMatched = new Set(
-      snapshot.itemAllocations.filter((a) => bSet.has(a.bagId)).map((a) => a.journeyItemId),
-    );
-    return active.filter((i) => iSet.has(i.id) || bagMatched.has(i.id));
+    if (bSet.size === 0 && iSet.size === 0) {
+      return active.map((item) => ({ item, expectedQty: computeInventory(item).availableActiveQty }));
+    }
+    const splitByItem = new Map<string, number>();
+    for (const a of snapshot.itemAllocations) {
+      if (bSet.has(a.bagId)) {
+        splitByItem.set(a.journeyItemId, (splitByItem.get(a.journeyItemId) ?? 0) + a.quantity);
+      }
+    }
+    const targets: Array<{ item: JourneyItemRow; expectedQty: number }> = [];
+    for (const item of active) {
+      const avail = computeInventory(item).availableActiveQty;
+      if (iSet.has(item.id)) {
+        targets.push({ item, expectedQty: avail });
+      } else if (splitByItem.has(item.id)) {
+        const splitQty = Math.min(avail, splitByItem.get(item.id)!);
+        if (splitQty > 1e-6) {
+          targets.push({ item, expectedQty: splitQty });
+        }
+      }
+    }
+    return targets;
   };
 
   return (
@@ -2032,12 +2049,12 @@ function SecondaryModulePanel({
                   const cpId = crypto.randomUUID();
                   const selBags = cpSelective ? cpSelectiveBagIds : [];
                   const matched = resolveItemsForCp(selBags, []);
-                  const verifs: VerificationRow[] = matched.map((i) => ({
+                  const verifs: VerificationRow[] = matched.map(({ item: i, expectedQty }) => ({
                     id: crypto.randomUUID(),
                     checkpointId: cpId,
                     journeyItemId: i.id,
                     itemNameSnapshot: i.name,
-                    expectedQtySnapshot: computeInventory(i).availableActiveQty,
+                    expectedQtySnapshot: expectedQty,
                     status: 'pending',
                   }));
                   onSave({
@@ -2181,14 +2198,13 @@ function SecondaryModulePanel({
                           </button>
                           <button
                             onClick={() => {
-                              // Sync items matching full or selective scope
+                              // Sync items matching full or selective scope (respecting split allocations)
                               const existingByItem = new Map(verifs.map((v) => [v.journeyItemId, v]));
-                              const nextVerifsForCp: VerificationRow[] = activeItems.map((it) => {
-                                const avail = computeInventory(it).availableActiveQty;
+                              const nextVerifsForCp: VerificationRow[] = activeItems.map(({ item: it, expectedQty }) => {
                                 const old = existingByItem.get(it.id);
                                 return old
-                                  ? { ...old, expectedQtySnapshot: avail }
-                                  : { id: crypto.randomUUID(), checkpointId: cp.id, journeyItemId: it.id, itemNameSnapshot: it.name, expectedQtySnapshot: avail, status: 'pending' };
+                                  ? { ...old, expectedQtySnapshot: expectedQty }
+                                  : { id: crypto.randomUUID(), checkpointId: cp.id, journeyItemId: it.id, itemNameSnapshot: it.name, expectedQtySnapshot: expectedQty, status: 'pending' };
                               });
                               onSave({
                                 ...snapshot,
@@ -2295,12 +2311,11 @@ function SecondaryModulePanel({
                                   : [...currentBags, b.id];
                                 const nextMatched = resolveItemsForCp(nextBags, cp.selectiveItemIds);
                                 const existingByItem = new Map(verifs.map((v) => [v.journeyItemId, v]));
-                                const nextVerifsForCp: VerificationRow[] = nextMatched.map((it) => {
-                                  const avail = computeInventory(it).availableActiveQty;
+                                const nextVerifsForCp: VerificationRow[] = nextMatched.map(({ item: it, expectedQty }) => {
                                   const old = existingByItem.get(it.id);
                                   return old
-                                    ? { ...old, expectedQtySnapshot: avail }
-                                    : { id: crypto.randomUUID(), checkpointId: cp.id, journeyItemId: it.id, itemNameSnapshot: it.name, expectedQtySnapshot: avail, status: 'pending' };
+                                    ? { ...old, expectedQtySnapshot: expectedQty }
+                                    : { id: crypto.randomUUID(), checkpointId: cp.id, journeyItemId: it.id, itemNameSnapshot: it.name, expectedQtySnapshot: expectedQty, status: 'pending' };
                                 });
                                 onSave({
                                   ...snapshot,
@@ -2324,12 +2339,11 @@ function SecondaryModulePanel({
                             onClick={() => {
                               const nextMatched = resolveItemsForCp([], []);
                               const existingByItem = new Map(verifs.map((v) => [v.journeyItemId, v]));
-                              const nextVerifsForCp: VerificationRow[] = nextMatched.map((it) => {
-                                const avail = computeInventory(it).availableActiveQty;
+                              const nextVerifsForCp: VerificationRow[] = nextMatched.map(({ item: it, expectedQty }) => {
                                 const old = existingByItem.get(it.id);
                                 return old
-                                  ? { ...old, expectedQtySnapshot: avail }
-                                  : { id: crypto.randomUUID(), checkpointId: cp.id, journeyItemId: it.id, itemNameSnapshot: it.name, expectedQtySnapshot: avail, status: 'pending' };
+                                  ? { ...old, expectedQtySnapshot: expectedQty }
+                                  : { id: crypto.randomUUID(), checkpointId: cp.id, journeyItemId: it.id, itemNameSnapshot: it.name, expectedQtySnapshot: expectedQty, status: 'pending' };
                               });
                               onSave({
                                 ...snapshot,
@@ -2350,28 +2364,47 @@ function SecondaryModulePanel({
                       </div>
                     </div>
                   )}
-                  {verifs.map((v) => (
-                    <div key={v.id} className="flex justify-between text-xs">
-                      <span>{v.itemNameSnapshot} ({formatQty(v.expectedQtySnapshot)})</span>
-                      <div className="flex gap-1">
-                        {(['verified', 'missing', 'pending'] as const).map((st) => (
-                          <button
-                            key={st}
-                            disabled={Boolean(cp.completedAt)}
-                            onClick={() =>
-                              onSave({
-                                ...snapshot,
-                                checkpointVerifications: snapshot.checkpointVerifications.map((x) => (x.id === v.id ? { ...x, status: st } : x)),
-                              })
-                            }
-                            className={`px-2 py-0.5 rounded border text-[11px] ${v.status === st ? 'border-sky-500 bg-sky-500/20 text-sky-400 font-bold' : 'border-[var(--border-subtle)]'}`}
-                          >
-                            {st}
-                          </button>
-                        ))}
+                  {verifs.map((v) => {
+                    const itemObj = itemById.get(v.journeyItemId);
+                    const totalAvail = itemObj ? computeInventory(itemObj).availableActiveQty : null;
+                    const itemAllocs = snapshot.itemAllocations.filter((a) => a.journeyItemId === v.journeyItemId);
+                    const splitSummary = itemAllocs
+                      .map((a) => {
+                        const bName = bags.find((b) => b.id === a.bagId)?.name ?? 'Bag';
+                        const cName = a.compartmentId ? allComps.find((c) => c.id === a.compartmentId)?.name : null;
+                        return `${cName ? `${bName} (${cName})` : bName}: ${formatQty(a.quantity)}`;
+                      })
+                      .join(' · ');
+                    const showTotal = totalAvail != null && Math.abs(totalAvail - v.expectedQtySnapshot) > 1e-6;
+                    return (
+                      <div key={v.id} className="flex items-start justify-between gap-2 text-xs">
+                        <div>
+                          <div>
+                            {v.itemNameSnapshot} ({formatQty(v.expectedQtySnapshot, itemObj?.unit)}
+                            {showTotal ? ` of ${formatQty(totalAvail, itemObj?.unit)} total` : ''})
+                          </div>
+                          {splitSummary && <div className="text-[11px] text-sky-400">{splitSummary}</div>}
+                        </div>
+                        <div className="flex gap-1 shrink-0">
+                          {(['verified', 'missing', 'pending'] as const).map((st) => (
+                            <button
+                              key={st}
+                              disabled={Boolean(cp.completedAt)}
+                              onClick={() =>
+                                onSave({
+                                  ...snapshot,
+                                  checkpointVerifications: snapshot.checkpointVerifications.map((x) => (x.id === v.id ? { ...x, status: st } : x)),
+                                })
+                              }
+                              className={`px-2 py-0.5 rounded border text-[11px] ${v.status === st ? 'border-sky-500 bg-sky-500/20 text-sky-400 font-bold' : 'border-[var(--border-subtle)]'}`}
+                            >
+                              {st}
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
                 <div className="flex justify-center">
                   <button
@@ -2384,12 +2417,13 @@ function SecondaryModulePanel({
                       );
                       if (!stopName?.trim()) return;
                       const cpId = crypto.randomUUID();
-                      const verifsForNew: VerificationRow[] = activeItems.map((it) => ({
+                      const fullTargets = resolveItemsForCp([], []);
+                      const verifsForNew: VerificationRow[] = fullTargets.map(({ item: it, expectedQty }) => ({
                         id: crypto.randomUUID(),
                         checkpointId: cpId,
                         journeyItemId: it.id,
                         itemNameSnapshot: it.name,
-                        expectedQtySnapshot: computeInventory(it).availableActiveQty,
+                        expectedQtySnapshot: expectedQty,
                         status: 'pending',
                       }));
                       const allCps = [...snapshot.checkpoints];

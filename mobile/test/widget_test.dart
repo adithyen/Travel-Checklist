@@ -311,7 +311,21 @@ void main() {
       );
       final selVerifs = await repo.watchCheckpointVerifications(selCp).first;
       expect(selVerifs.map((v) => v.journeyItemId).toSet(), {towelId});
+      expect(selVerifs.first.expectedQtySnapshot, 1.0); // split qty in daypackId (NOT total 2.0)
       expect(selVerifs.any((v) => v.journeyItemId == winterCoatId), false);
+
+      // Updating split allocation syncs pending selective checkpoint count automatically
+      final daypackAlloc = (await repo.watchJourneyAllocations(jId).first)
+          .firstWhere((a) => a.journeyItemId == towelId && a.bagId == daypackId);
+      await repo.updateAllocation(
+        allocationId: daypackAlloc.id,
+        bagId: daypackId,
+        compartmentId: null,
+        quantity: 2,
+      );
+      await repo.syncPendingCheckpointItems(selCp);
+      final resyncedSelVerifs = await repo.watchCheckpointVerifications(selCp).first;
+      expect(resyncedSelVerifs.first.expectedQtySnapshot, 2.0);
 
       // Edit existing checkpoint after creation (rename & switch Full <-> Selective) & reorder stops
       await repo.updateCheckpoint(

@@ -463,132 +463,192 @@ class _CheckpointVerifyScreenState extends ConsumerState<CheckpointVerifyScreen>
           ],
         ],
       ),
-      body: StreamBuilder<List<CheckpointVerification>>(
-        stream: repo.watchCheckpointVerifications(widget.checkpoint.id),
-        builder: (context, snap) {
-          final verifs = snap.data ?? const <CheckpointVerification>[];
-          final verifiedCount = verifs.where((v) => v.status == 'verified').length;
-          final missingCount = verifs.where((v) => v.status == 'missing').length;
-          final pendingCount = verifs.where((v) => v.status == 'pending').length;
+      body: StreamBuilder<List<Checkpoint>>(
+        stream: repo.watchCheckpoints(widget.checkpoint.journeyId),
+        builder: (context, cpSnap) {
+          final currentCp = cpSnap.data?.where((c) => c.id == widget.checkpoint.id).firstOrNull ?? widget.checkpoint;
+          final scope = SelectiveCheckpointScope.parse(currentCp.notes);
 
-          return Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(14),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
+          return StreamBuilder<List<Bag>>(
+            stream: repo.watchBags(widget.checkpoint.journeyId),
+            builder: (context, bagSnap) {
+              final bagMap = {for (final b in (bagSnap.data ?? const <Bag>[])) b.id: b};
+              return StreamBuilder<List<Compartment>>(
+                stream: repo.watchJourneyCompartments(widget.checkpoint.journeyId),
+                builder: (context, compSnap) {
+                  final compMap = {for (final c in (compSnap.data ?? const <Compartment>[])) c.id: c};
+                  return StreamBuilder<List<ItemAllocation>>(
+                    stream: repo.watchJourneyAllocations(widget.checkpoint.journeyId),
+                    builder: (context, allocSnap) {
+                      final allAllocs = allocSnap.data ?? const <ItemAllocation>[];
+                      return StreamBuilder<List<JourneyItem>>(
+                        stream: repo.watchJourneyItems(widget.checkpoint.journeyId),
+                        builder: (context, itemSnap) {
+                          final itemMap = {for (final i in (itemSnap.data ?? const <JourneyItem>[])) i.id: i};
+                          return StreamBuilder<List<CheckpointVerification>>(
+                            stream: repo.watchCheckpointVerifications(widget.checkpoint.id),
+                            builder: (context, snap) {
+                              final verifs = snap.data ?? const <CheckpointVerification>[];
+                              final verifiedCount = verifs.where((v) => v.status == 'verified').length;
+                              final missingCount = verifs.where((v) => v.status == 'missing').length;
+                              final pendingCount = verifs.where((v) => v.status == 'pending').length;
+
+                              return Column(
                                 children: [
-                                  Text(
-                                    '$verifiedCount / ${verifs.length} verified',
-                                    style: AppTheme.tabularNumberStyle.copyWith(fontSize: 18),
-                                  ),
-                                  if (missingCount > 0)
-                                    Text(
-                                      '$missingCount marked missing',
-                                      style: const TextStyle(color: AppColors.crimson, fontWeight: FontWeight.w600),
-                                    ),
-                                  Text(
-                                    widget.checkpoint.completedAt != null
-                                        ? 'Completed — historical snapshot preserved'
-                                        : 'Includes items packed from home + acquired up to this stop',
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: widget.checkpoint.completedAt != null ? AppColors.emerald : AppColors.slate,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            if (widget.checkpoint.completedAt == null)
-                              FilledButton(
-                                onPressed: () async {
-                                  await repo.completeCheckpoint(widget.checkpoint.id);
-                                  if (context.mounted) Navigator.pop(context);
-                                },
-                                child: const Text('Complete'),
-                              ),
-                          ],
-                        ),
-                        if (widget.checkpoint.completedAt == null && pendingCount > 0) ...[
-                          const SizedBox(height: 10),
-                          SizedBox(
-                            width: double.infinity,
-                            child: OutlinedButton.icon(
-                              onPressed: () => repo.verifyAllRemainingAtCheckpoint(widget.checkpoint.id),
-                              icon: const Icon(Icons.done_all_rounded, size: 18),
-                              label: Text('Verify All Remaining ($pendingCount)'),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              Expanded(
-                child: verifs.isEmpty
-                    ? Center(
-                        child: Padding(
-                          padding: const EdgeInsets.all(24),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Text(
-                                'No items in this checkpoint yet. Pack items, or adjust Selective Repack bags/items if this is a fresh-up stop.',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(color: AppColors.slate),
-                              ),
-                              if (widget.checkpoint.completedAt == null) ...[
-                                const SizedBox(height: 12),
-                                OutlinedButton.icon(
-                                  onPressed: () => _configureSelectiveScope(context, repo),
-                                  icon: const Icon(Icons.filter_alt_outlined, size: 18),
-                                  label: const Text('Select Opened Bags / Items'),
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
-                      )
-                    : ListView.separated(
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 32),
-                        itemCount: verifs.length,
-                        separatorBuilder: (context, index) => const SizedBox(height: 8),
-                        itemBuilder: (context, idx) {
-                          final v = verifs[idx];
-                          return Card(
-                            child: ListTile(
-                              title: Text(v.itemNameSnapshot, style: const TextStyle(fontWeight: FontWeight.w600)),
-                              subtitle: Text('Expected: ${formatQty(v.expectedQtySnapshot)}'),
-                              trailing: SegmentedButton<String>(
-                                segments: const [
-                                  ButtonSegment(value: 'verified', icon: Icon(Icons.check_rounded, size: 16)),
-                                  ButtonSegment(value: 'missing', icon: Icon(Icons.close_rounded, size: 16)),
-                                  ButtonSegment(value: 'pending', icon: Icon(Icons.remove_rounded, size: 16)),
-                                ],
-                                selected: {v.status},
-                                onSelectionChanged: widget.checkpoint.completedAt != null
-                                    ? null
-                                    : (sel) => repo.setCheckpointVerificationStatus(
-                                          verificationId: v.id,
-                                          status: sel.first,
+                                  Padding(
+                                    padding: const EdgeInsets.all(16),
+                                    child: Card(
+                                      child: Padding(
+                                        padding: const EdgeInsets.all(14),
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Expanded(
+                                                  child: Column(
+                                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                                    children: [
+                                                      Text(
+                                                        '$verifiedCount / ${verifs.length} verified',
+                                                        style: AppTheme.tabularNumberStyle.copyWith(fontSize: 18),
+                                                      ),
+                                                      if (missingCount > 0)
+                                                        Text(
+                                                          '$missingCount marked missing',
+                                                          style: const TextStyle(color: AppColors.crimson, fontWeight: FontWeight.w600),
+                                                        ),
+                                                      Text(
+                                                        currentCp.completedAt != null
+                                                            ? 'Completed — historical snapshot preserved'
+                                                            : (scope.isSelective
+                                                                ? 'Selective Fresh-up: counting split items inside ${scope.bagIds.length} opened bag(s)'
+                                                                : 'Includes items packed from home + acquired up to this stop'),
+                                                        style: TextStyle(
+                                                          fontSize: 12,
+                                                          color: currentCp.completedAt != null
+                                                              ? AppColors.emerald
+                                                              : (scope.isSelective ? AppColors.amber : AppColors.slate),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ),
+                                                if (currentCp.completedAt == null)
+                                                  FilledButton(
+                                                    onPressed: () async {
+                                                      await repo.completeCheckpoint(widget.checkpoint.id);
+                                                      if (context.mounted) Navigator.pop(context);
+                                                    },
+                                                    child: const Text('Complete'),
+                                                  ),
+                                              ],
+                                            ),
+                                            if (currentCp.completedAt == null && pendingCount > 0) ...[
+                                              const SizedBox(height: 10),
+                                              SizedBox(
+                                                width: double.infinity,
+                                                child: OutlinedButton.icon(
+                                                  onPressed: () => repo.verifyAllRemainingAtCheckpoint(widget.checkpoint.id),
+                                                  icon: const Icon(Icons.done_all_rounded, size: 18),
+                                                  label: Text('Verify All Remaining ($pendingCount)'),
+                                                ),
+                                              ),
+                                            ],
+                                          ],
                                         ),
-                              ),
-                            ),
+                                      ),
+                                    ),
+                                  ),
+                                  Expanded(
+                                    child: verifs.isEmpty
+                                        ? Center(
+                                            child: Padding(
+                                              padding: const EdgeInsets.all(24),
+                                              child: Column(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  const Text(
+                                                    'No items in this checkpoint yet. Pack items, or adjust Selective Repack bags/items if this is a fresh-up stop.',
+                                                    textAlign: TextAlign.center,
+                                                    style: TextStyle(color: AppColors.slate),
+                                                  ),
+                                                  if (currentCp.completedAt == null) ...[
+                                                    const SizedBox(height: 12),
+                                                    OutlinedButton.icon(
+                                                      onPressed: () => _configureSelectiveScope(context, repo),
+                                                      icon: const Icon(Icons.filter_alt_outlined, size: 18),
+                                                      label: const Text('Select Opened Bags / Items'),
+                                                    ),
+                                                  ],
+                                                ],
+                                              ),
+                                            ),
+                                          )
+                                        : ListView.separated(
+                                            padding: const EdgeInsets.fromLTRB(16, 0, 16, 32),
+                                            itemCount: verifs.length,
+                                            separatorBuilder: (context, index) => const SizedBox(height: 8),
+                                            itemBuilder: (context, idx) {
+                                              final v = verifs[idx];
+                                              final item = itemMap[v.journeyItemId];
+                                              final unit = item?.unit ?? '';
+                                              final totalActive = item?.quantities.availableActiveQty;
+                                              final itemAllocs = allAllocs.where((a) => a.journeyItemId == v.journeyItemId).toList();
+                                              final splitParts = itemAllocs.map((a) {
+                                                final bName = bagMap[a.bagId]?.name ?? 'Bag';
+                                                final cName = a.compartmentId != null ? compMap[a.compartmentId!]?.name : null;
+                                                final loc = cName != null ? '$bName ($cName)' : bName;
+                                                return '$loc: ${formatQty(a.quantity)}';
+                                              }).toList();
+                                              final showTotalNote = totalActive != null && (totalActive - v.expectedQtySnapshot).abs() > 1e-6;
+
+                                              return Card(
+                                                child: ListTile(
+                                                  title: Text(v.itemNameSnapshot, style: const TextStyle(fontWeight: FontWeight.w600)),
+                                                  subtitle: Column(
+                                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                                    children: [
+                                                      Text(
+                                                        'Expected: ${formatQty(v.expectedQtySnapshot, unit)}${showTotalNote ? ' (of ${formatQty(totalActive, unit)} total)' : ''}',
+                                                      ),
+                                                      if (splitParts.isNotEmpty)
+                                                        Text(
+                                                          splitParts.join(' · '),
+                                                          style: const TextStyle(fontSize: 11, color: AppColors.cyan),
+                                                        ),
+                                                    ],
+                                                  ),
+                                                  trailing: SegmentedButton<String>(
+                                                    segments: const [
+                                                      ButtonSegment(value: 'verified', icon: Icon(Icons.check_rounded, size: 16)),
+                                                      ButtonSegment(value: 'missing', icon: Icon(Icons.close_rounded, size: 16)),
+                                                      ButtonSegment(value: 'pending', icon: Icon(Icons.remove_rounded, size: 16)),
+                                                    ],
+                                                    selected: {v.status},
+                                                    onSelectionChanged: currentCp.completedAt != null
+                                                        ? null
+                                                        : (sel) => repo.setCheckpointVerificationStatus(
+                                                              verificationId: v.id,
+                                                              status: sel.first,
+                                                            ),
+                                                  ),
+                                                ),
+                                              );
+                                            },
+                                          ),
+                                  ),
+                                ],
+                              );
+                            },
                           );
                         },
-                      ),
-              ),
-            ],
+                      );
+                    },
+                  );
+                },
+              );
+            },
           );
         },
       ),

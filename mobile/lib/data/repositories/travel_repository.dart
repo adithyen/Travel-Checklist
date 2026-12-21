@@ -1645,6 +1645,18 @@ class TravelRepository {
         .watch();
   }
 
+  Stream<List<Compartment>> watchJourneyCompartments(String journeyId) {
+    final query = db.select(db.compartments).join([
+      innerJoin(db.bags, db.bags.id.equalsExp(db.compartments.bagId)),
+    ])
+      ..where(db.bags.journeyId.equals(journeyId) &
+          db.bags.deletedAt.isNull() &
+          db.compartments.deletedAt.isNull())
+      ..orderBy([OrderingTerm.asc(db.compartments.sortOrder)]);
+
+    return query.watch().map((rows) => rows.map((r) => r.readTable(db.compartments)).toList());
+  }
+
   Stream<List<ItemAllocation>> watchJourneyAllocations(String journeyId) {
     final query = db.select(db.itemAllocations).join([
       innerJoin(db.bags, db.bags.id.equalsExp(db.itemAllocations.bagId)),
@@ -1957,8 +1969,11 @@ class TravelRepository {
         .watch();
   }
 
-  /// Resolves active items matching either full repack or selective (fresh-up opened bags / selected items).
-  Future<List<JourneyItem>> _resolveCheckpointItems({
+  /// Resolves active items and their expected quantity for a checkpoint.
+  /// For selective (fresh-up) stops with selected bags, expected quantity reflects
+  /// the split allocation inside those opened bags (capped at availableActiveQty)
+  /// rather than the item's full quantity across unopened suitcases.
+  Future<List<({JourneyItem item, double expectedQty})>> _resolveCheckpointTargets({
     required String journeyId,
     required SelectiveCheckpointScope scope,
   }) async {
@@ -1966,20 +1981,35 @@ class TravelRepository {
           ..where((t) => t.journeyId.equals(journeyId) & t.deletedAt.isNull()))
         .get();
     final active = items.where((i) => i.quantities.availableActiveQty > 1e-6).toList();
-    if (!scope.isSelective) return active;
+    if (!scope.isSelective) {
+      return active.map((i) => (item: i, expectedQty: i.quantities.availableActiveQty)).toList();
+    }
 
     final bagSet = scope.bagIds.toSet();
     final itemSet = scope.itemIds.toSet();
-    final bagMatchedIds = <String>{};
+    final splitQtyByItem = <String, double>{};
     if (bagSet.isNotEmpty) {
       final allocs = await (db.select(db.itemAllocations)
             ..where((t) => t.bagId.isIn(bagSet.toList()) & t.deletedAt.isNull()))
           .get();
       for (final a in allocs) {
-        bagMatchedIds.add(a.journeyItemId);
+        splitQtyByItem[a.journeyItemId] = (splitQtyByItem[a.journeyItemId] ?? 0.0) + a.quantity;
       }
     }
-    return active.where((i) => itemSet.contains(i.id) || bagMatchedIds.contains(i.id)).toList();
+
+    final targets = <({JourneyItem item, double expectedQty})>[];
+    for (final item in active) {
+      final avail = item.quantities.availableActiveQty;
+      if (itemSet.contains(item.id)) {
+        targets.add((item: item, expectedQty: avail));
+      } else if (splitQtyByItem.containsKey(item.id)) {
+        final splitQty = math.min(avail, splitQtyByItem[item.id]!);
+        if (splitQty > 1e-6) {
+          targets.add((item: item, expectedQty: splitQty));
+        }
+      }
+    }
+    return targets;
   }
 
   /// Creates a checkpoint (at the end or inserted at [insertAtIndex] between existing stops)
@@ -2029,7 +2059,7 @@ class TravelRepository {
         }
       }
 
-      final activeItems = await _resolveCheckpointItems(journeyId: journeyId, scope: scope);
+      final targets = await _resolveCheckpointTargets(journeyId: journeyId, scope: scope);
 
       await db.into(db.checkpoints).insert(
             CheckpointsCompanion.insert(
@@ -2039,7 +2069,7 @@ class TravelRepository {
               location: Value(location?.trim()),
               notes: Value(serializedNotes),
               scheduledAt: Value(scheduledAt?.toUtc()),
-              totalExpectedItemsSnapshot: Value(activeItems.length),
+              totalExpectedItemsSnapshot: Value(targets.length),
               verifiedItemsSnapshot: const Value(0),
               missingItemsSnapshot: const Value(0),
               sortOrder: Value(targetOrder),
@@ -2048,15 +2078,15 @@ class TravelRepository {
             ),
           );
 
-      for (final item in activeItems) {
-        final expectedQty = item.quantities.availableActiveQty;
+      for (final target in targets) {
+        final expectedQty = target.expectedQty;
         if (expectedQty <= 1e-6) continue;
         await db.into(db.checkpointVerifications).insert(
               CheckpointVerificationsCompanion.insert(
                 id: _uuid.v4(),
                 checkpointId: id,
-                journeyItemId: item.id,
-                itemNameSnapshot: item.name,
+                journeyItemId: target.item.id,
+                itemNameSnapshot: target.item.name,
                 expectedQtySnapshot: expectedQty,
                 status: const Value('pending'),
                 createdAt: now,
@@ -2199,14 +2229,16 @@ class TravelRepository {
     final verifByItem = {for (final v in existingVerifs) v.journeyItemId: v};
 
     final scope = SelectiveCheckpointScope.parse(cp.notes);
-    final items = await _resolveCheckpointItems(journeyId: cp.journeyId, scope: scope);
-    final activeById = <String, JourneyItem>{for (final item in items) item.id: item};
+    final targets = await _resolveCheckpointTargets(journeyId: cp.journeyId, scope: scope);
+    final targetById = <String, ({JourneyItem item, double expectedQty})>{
+      for (final t in targets) t.item.id: t,
+    };
 
     await db.transaction(() async {
-      // Add newly packed / newly purchased items
-      for (final entry in activeById.entries) {
-        final item = entry.value;
-        final avail = item.quantities.availableActiveQty;
+      // Add newly packed / newly purchased items with bag-split-aware expected quantity
+      for (final entry in targetById.entries) {
+        final item = entry.value.item;
+        final expectedQty = entry.value.expectedQty;
         final existing = verifByItem[item.id];
         if (existing == null) {
           await db.into(db.checkpointVerifications).insert(
@@ -2215,25 +2247,25 @@ class TravelRepository {
                   checkpointId: checkpointId,
                   journeyItemId: item.id,
                   itemNameSnapshot: item.name,
-                  expectedQtySnapshot: avail,
+                  expectedQtySnapshot: expectedQty,
                   status: const Value('pending'),
                   createdAt: now,
                   updatedAt: now,
                 ),
               );
-        } else if ((existing.expectedQtySnapshot - avail).abs() > 1e-6) {
+        } else if ((existing.expectedQtySnapshot - expectedQty).abs() > 1e-6) {
           await (db.update(db.checkpointVerifications)..where((t) => t.id.equals(existing.id))).write(
             CheckpointVerificationsCompanion(
-              expectedQtySnapshot: Value(avail),
+              expectedQtySnapshot: Value(expectedQty),
               updatedAt: Value(now),
             ),
           );
         }
       }
 
-      // Soft-remove depleted/consumed/deleted items from pending checkpoints
+      // Soft-remove depleted/consumed/deleted or out-of-scope items from pending checkpoints
       for (final existing in existingVerifs) {
-        if (!activeById.containsKey(existing.journeyItemId)) {
+        if (!targetById.containsKey(existing.journeyItemId)) {
           await (db.update(db.checkpointVerifications)..where((t) => t.id.equals(existing.id))).write(
             CheckpointVerificationsCompanion(deletedAt: Value(now), updatedAt: Value(now)),
           );

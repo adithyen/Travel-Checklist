@@ -1,0 +1,14 @@
+# Flutter & Drift / SQLite / Auth ProGuard keep rules
+-keep class io.flutter.app.** { *; }
+-keep class io.flutter.plugin.** { *; }
+-keep class io.flutter.util.** { *; }
+-keep class io.flutter.view.** { *; }
+-keep class io.flutter.** { *; }
+-keep class io.flutter.plugins.** { *; }
+-keep class com.linusu.flutter_web_auth_2.** { *; }
+-keep class com.dexterous.flutterlocalnotifications.** { *; }
+-keep class eu.simonbinder.sqlite3_flutter_libs.** { *; }
+-keep class androidx.lifecycle.** { *; }
+-dontwarn com.google.android.play.core.**
+-dontwarn java.awt.**
+-dontwarn javax.swing.**

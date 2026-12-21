@@ -41,7 +41,7 @@ class CheckpointsScreen extends ConsumerWidget {
                     ),
                     const SizedBox(height: 16),
                     FilledButton.icon(
-                      onPressed: () => _createCheckpointDialog(context, repo, cps),
+                      onPressed: () => _showCheckpointDialog(context, repo, cps),
                       icon: const Icon(Icons.add_rounded),
                       label: const Text('Create Checkpoint'),
                     ),
@@ -51,9 +51,25 @@ class CheckpointsScreen extends ConsumerWidget {
             );
           }
 
-          return ListView.builder(
+          return ReorderableListView.builder(
+            buildDefaultDragHandles: false,
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
+            header: const Padding(
+              padding: EdgeInsets.only(bottom: 10),
+              child: Text(
+                'Hold & drag any stop to reorder · Tap Edit to rename or switch Selective Repack',
+                style: TextStyle(fontSize: 11, color: AppColors.slate),
+                textAlign: TextAlign.center,
+              ),
+            ),
             itemCount: cps.length,
+            onReorderItem: (oldIndex, newIndex) async {
+              if (oldIndex == newIndex) return;
+              final next = List<Checkpoint>.from(cps);
+              final moved = next.removeAt(oldIndex);
+              next.insert(newIndex, moved);
+              await repo.reorderCheckpoints(journeyId, next.map((c) => c.id).toList());
+            },
             itemBuilder: (context, idx) {
               final cp = cps[idx];
               final total = cp.totalExpectedItemsSnapshot ?? 0;
@@ -64,97 +80,127 @@ class CheckpointsScreen extends ConsumerWidget {
               final scope = SelectiveCheckpointScope.parse(cp.notes);
 
               return Column(
+                key: ValueKey(cp.id),
                 children: [
-                  Card(
-                    child: ListTile(
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                      leading: CircleAvatar(
-                        radius: 18,
-                        backgroundColor: (isCompleted ? AppColors.emerald : (scope.isSelective ? AppColors.amber : AppColors.cyan)).withValues(alpha: 0.16),
-                        child: isCompleted
-                            ? const Icon(Icons.verified_rounded, color: AppColors.emerald, size: 18)
-                            : Text(
-                                '${idx + 1}',
-                                style: AppTheme.tabularNumberStyle.copyWith(
-                                  color: scope.isSelective ? AppColors.amber : AppColors.cyan,
-                                  fontSize: 13,
+                  ReorderableDelayedDragStartListener(
+                    index: idx,
+                    child: Card(
+                      child: ListTile(
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        leading: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            ReorderableDragStartListener(
+                              index: idx,
+                              child: const Padding(
+                                padding: EdgeInsets.only(right: 6),
+                                child: Icon(Icons.drag_indicator_rounded, size: 18, color: AppColors.slate),
+                              ),
+                            ),
+                            CircleAvatar(
+                              radius: 17,
+                              backgroundColor: (isCompleted ? AppColors.emerald : (scope.isSelective ? AppColors.amber : AppColors.cyan)).withValues(alpha: 0.16),
+                              child: isCompleted
+                                  ? const Icon(Icons.verified_rounded, color: AppColors.emerald, size: 18)
+                                  : Text(
+                                      '${idx + 1}',
+                                      style: AppTheme.tabularNumberStyle.copyWith(
+                                        color: scope.isSelective ? AppColors.amber : AppColors.cyan,
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                            ),
+                          ],
+                        ),
+                        title: Row(
+                          children: [
+                            Expanded(child: Text(cp.name, style: const TextStyle(fontWeight: FontWeight.w700))),
+                            if (scope.isSelective)
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: AppColors.amber.withValues(alpha: 0.16),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: const Text(
+                                  'Fresh-up / Selective',
+                                  style: TextStyle(fontSize: 10, color: AppColors.amber, fontWeight: FontWeight.w700),
                                 ),
                               ),
-                      ),
-                      title: Row(
-                        children: [
-                          Expanded(child: Text(cp.name, style: const TextStyle(fontWeight: FontWeight.w700))),
-                          if (scope.isSelective)
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: AppColors.amber.withValues(alpha: 0.16),
-                                borderRadius: BorderRadius.circular(6),
+                          ],
+                        ),
+                        subtitle: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (cp.location != null && cp.location!.isNotEmpty) Text(cp.location!),
+                            if (scope.isSelective)
+                              Text(
+                                'Selective: ${scope.bagIds.length} bag(s)${scope.itemIds.isNotEmpty ? ' + ${scope.itemIds.length} item(s)' : ''}',
+                                style: const TextStyle(fontSize: 11, color: AppColors.amber),
                               ),
-                              child: Text(
-                                'Fresh-up / Selective',
-                                style: const TextStyle(fontSize: 10, color: AppColors.amber, fontWeight: FontWeight.w700),
-                              ),
-                            ),
-                        ],
-                      ),
-                      subtitle: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          if (cp.location != null && cp.location!.isNotEmpty) Text(cp.location!),
-                          if (scope.isSelective)
                             Text(
-                              'Selective: ${scope.bagIds.length} bag(s)${scope.itemIds.isNotEmpty ? ' + ${scope.itemIds.length} item(s)' : ''}',
-                              style: const TextStyle(fontSize: 11, color: AppColors.amber),
-                            ),
-                          Text(
-                            '$verified/$total verified ($pct%)${missing > 0 ? ' · $missing missing' : ''}${isCompleted ? ' · Completed ${DateFormat('d MMM HH:mm').format(cp.completedAt!.toLocal())}' : ' · Tap to repack'}',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: missing > 0 ? AppColors.crimson : AppColors.slate,
-                            ),
-                          ),
-                        ],
-                      ),
-                      trailing: PopupMenuButton<String>(
-                        onSelected: (action) async {
-                          if (action == 'insert_after') {
-                            await _createCheckpointDialog(context, repo, cps, insertAtIndex: idx + 1);
-                          } else if (action == 'move_up') {
-                            await repo.moveCheckpoint(cp.id, -1);
-                          } else if (action == 'move_down') {
-                            await repo.moveCheckpoint(cp.id, 1);
-                          } else if (action == 'delete') {
-                            final confirm = await showDialog<bool>(
-                              context: context,
-                              builder: (ctx) => AlertDialog(
-                                title: const Text('Remove Checkpoint?'),
-                                content: Text('Remove "${cp.name}" from this journey?'),
-                                actions: [
-                                  TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-                                  FilledButton(
-                                    style: FilledButton.styleFrom(backgroundColor: AppColors.crimson),
-                                    onPressed: () => Navigator.pop(ctx, true),
-                                    child: const Text('Remove'),
-                                  ),
-                                ],
+                              '$verified/$total verified ($pct%)${missing > 0 ? ' · $missing missing' : ''}${isCompleted ? ' · Completed ${DateFormat('d MMM HH:mm').format(cp.completedAt!.toLocal())}' : ' · Tap to repack'}',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: missing > 0 ? AppColors.crimson : AppColors.slate,
                               ),
-                            );
-                            if (confirm == true) await repo.deleteCheckpoint(cp.id);
-                          }
-                        },
-                        itemBuilder: (_) => [
-                          const PopupMenuItem(value: 'insert_after', child: Text('Insert stop after this')),
-                          if (idx > 0) const PopupMenuItem(value: 'move_up', child: Text('Move up')),
-                          if (idx < cps.length - 1) const PopupMenuItem(value: 'move_down', child: Text('Move down')),
-                          const PopupMenuDivider(),
-                          const PopupMenuItem(value: 'delete', child: Text('Remove checkpoint')),
-                        ],
-                      ),
-                      onTap: () => Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => CheckpointVerifyScreen(checkpoint: cp),
+                            ),
+                          ],
+                        ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              tooltip: 'Edit checkpoint / Selective Repack',
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(Icons.edit_outlined, size: 19),
+                              onPressed: () => _showCheckpointDialog(context, repo, cps, editing: cp),
+                            ),
+                            PopupMenuButton<String>(
+                              onSelected: (action) async {
+                                if (action == 'edit') {
+                                  await _showCheckpointDialog(context, repo, cps, editing: cp);
+                                } else if (action == 'insert_after') {
+                                  await _showCheckpointDialog(context, repo, cps, insertAtIndex: idx + 1);
+                                } else if (action == 'move_up') {
+                                  await repo.moveCheckpoint(cp.id, -1);
+                                } else if (action == 'move_down') {
+                                  await repo.moveCheckpoint(cp.id, 1);
+                                } else if (action == 'delete') {
+                                  final confirm = await showDialog<bool>(
+                                    context: context,
+                                    builder: (ctx) => AlertDialog(
+                                      title: const Text('Remove Checkpoint?'),
+                                      content: Text('Remove "${cp.name}" from this journey?'),
+                                      actions: [
+                                        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+                                        FilledButton(
+                                          style: FilledButton.styleFrom(backgroundColor: AppColors.crimson),
+                                          onPressed: () => Navigator.pop(ctx, true),
+                                          child: const Text('Remove'),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                  if (confirm == true) await repo.deleteCheckpoint(cp.id);
+                                }
+                              },
+                              itemBuilder: (_) => [
+                                const PopupMenuItem(value: 'edit', child: Text('Edit stop & Selective Repack')),
+                                const PopupMenuItem(value: 'insert_after', child: Text('Insert stop after this')),
+                                if (idx > 0) const PopupMenuItem(value: 'move_up', child: Text('Move up')),
+                                if (idx < cps.length - 1) const PopupMenuItem(value: 'move_down', child: Text('Move down')),
+                                const PopupMenuDivider(),
+                                const PopupMenuItem(value: 'delete', child: Text('Remove checkpoint')),
+                              ],
+                            ),
+                          ],
+                        ),
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => CheckpointVerifyScreen(checkpoint: cp),
+                          ),
                         ),
                       ),
                     ),
@@ -167,7 +213,7 @@ class CheckpointsScreen extends ConsumerWidget {
                           visualDensity: VisualDensity.compact,
                           foregroundColor: AppColors.slate,
                         ),
-                        onPressed: () => _createCheckpointDialog(context, repo, cps, insertAtIndex: idx + 1),
+                        onPressed: () => _showCheckpointDialog(context, repo, cps, insertAtIndex: idx + 1),
                         icon: const Icon(Icons.add_circle_outline_rounded, size: 15),
                         label: Text(
                           idx < cps.length - 1 ? 'Insert stop between #${idx + 1} and #${idx + 2}' : 'Add next stop',
@@ -187,7 +233,7 @@ class CheckpointsScreen extends ConsumerWidget {
         builder: (context, snap) {
           final cps = snap.data ?? const <Checkpoint>[];
           return FloatingActionButton.extended(
-            onPressed: () => _createCheckpointDialog(context, repo, cps),
+            onPressed: () => _showCheckpointDialog(context, repo, cps),
             icon: const Icon(Icons.add_location_alt_outlined),
             label: const Text('Add Checkpoint'),
           );
@@ -196,10 +242,11 @@ class CheckpointsScreen extends ConsumerWidget {
     );
   }
 
-  Future<void> _createCheckpointDialog(
+  Future<void> _showCheckpointDialog(
     BuildContext context,
     TravelRepository repo,
     List<Checkpoint> existing, {
+    Checkpoint? editing,
     int? insertAtIndex,
   }) async {
     final bags = await repo.watchBags(journeyId).first;
@@ -207,41 +254,48 @@ class CheckpointsScreen extends ConsumerWidget {
     final activeItems = items.where((i) => i.quantities.availableActiveQty > 1e-6).toList();
     if (!context.mounted) return;
 
-    final nameCtrl = TextEditingController();
-    final locCtrl = TextEditingController();
-    var preset = AppConstants.checkpointPresets[2]; // Before checking out of hotel
+    final existingScope = editing != null ? SelectiveCheckpointScope.parse(editing.notes) : const SelectiveCheckpointScope();
+    final nameCtrl = TextEditingController(text: editing?.name ?? '');
+    final locCtrl = TextEditingController(text: editing?.location ?? '');
+    var preset = AppConstants.checkpointPresets[2];
     var targetIdx = insertAtIndex ?? existing.length;
-    var isSelective = false;
-    final selectedBagIds = <String>{};
-    final selectedItemIds = <String>{};
+    var isSelective = existingScope.isSelective;
+    final selectedBagIds = existingScope.bagIds.toSet();
+    final selectedItemIds = existingScope.itemIds.toSet();
 
     final ok = await showDialog<bool>(
       context: context,
       builder: (_) => StatefulBuilder(
         builder: (ctx, setS) => AlertDialog(
-          title: Text(insertAtIndex != null ? 'Insert Stop In Between' : 'New Repack Checkpoint'),
+          title: Text(
+            editing != null
+                ? 'Edit Repack Checkpoint'
+                : (insertAtIndex != null ? 'Insert Stop In Between' : 'New Repack Checkpoint'),
+          ),
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                DropdownButtonFormField<String>(
-                  initialValue: preset,
-                  isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Preset'),
-                  items: AppConstants.checkpointPresets
-                      .map((p) => DropdownMenuItem(value: p, child: Text(p)))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) {
-                      setS(() {
-                        preset = v;
-                        if (nameCtrl.text.isEmpty) nameCtrl.text = v;
-                      });
-                    }
-                  },
-                ),
-                const SizedBox(height: 10),
+                if (editing == null) ...[
+                  DropdownButtonFormField<String>(
+                    initialValue: preset,
+                    isExpanded: true,
+                    decoration: const InputDecoration(labelText: 'Preset'),
+                    items: AppConstants.checkpointPresets
+                        .map((p) => DropdownMenuItem(value: p, child: Text(p)))
+                        .toList(),
+                    onChanged: (v) {
+                      if (v != null) {
+                        setS(() {
+                          preset = v;
+                          if (nameCtrl.text.isEmpty) nameCtrl.text = v;
+                        });
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                ],
                 TextField(
                   controller: nameCtrl,
                   decoration: const InputDecoration(
@@ -254,7 +308,7 @@ class CheckpointsScreen extends ConsumerWidget {
                   controller: locCtrl,
                   decoration: const InputDecoration(labelText: 'Hotel / Stay / Location (optional)'),
                 ),
-                if (existing.isNotEmpty) ...[
+                if (editing == null && existing.isNotEmpty) ...[
                   const SizedBox(height: 10),
                   DropdownButtonFormField<int>(
                     initialValue: targetIdx,
@@ -335,21 +389,34 @@ class CheckpointsScreen extends ConsumerWidget {
           ),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Add Stop')),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(editing != null ? 'Save Changes' : 'Add Stop'),
+            ),
           ],
         ),
       ),
     );
 
     if (ok == true) {
-      await repo.createCheckpoint(
-        journeyId: journeyId,
-        name: nameCtrl.text.trim().isEmpty ? (isSelective ? 'Fresh-up Selective Repack' : preset) : nameCtrl.text.trim(),
-        location: locCtrl.text,
-        insertAtIndex: targetIdx,
-        selectiveBagIds: isSelective ? selectedBagIds.toList() : const [],
-        selectiveItemIds: isSelective ? selectedItemIds.toList() : const [],
-      );
+      if (editing != null) {
+        await repo.updateCheckpoint(
+          checkpointId: editing.id,
+          name: nameCtrl.text.trim().isEmpty ? editing.name : nameCtrl.text.trim(),
+          location: locCtrl.text,
+          selectiveBagIds: isSelective ? selectedBagIds.toList() : const [],
+          selectiveItemIds: isSelective ? selectedItemIds.toList() : const [],
+        );
+      } else {
+        await repo.createCheckpoint(
+          journeyId: journeyId,
+          name: nameCtrl.text.trim().isEmpty ? (isSelective ? 'Fresh-up Selective Repack' : preset) : nameCtrl.text.trim(),
+          location: locCtrl.text,
+          insertAtIndex: targetIdx,
+          selectiveBagIds: isSelective ? selectedBagIds.toList() : const [],
+          selectiveItemIds: isSelective ? selectedItemIds.toList() : const [],
+        );
+      }
     }
   }
 }

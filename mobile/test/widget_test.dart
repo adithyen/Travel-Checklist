@@ -312,6 +312,19 @@ void main() {
       final selVerifs = await repo.watchCheckpointVerifications(selCp).first;
       expect(selVerifs.map((v) => v.journeyItemId).toSet(), {towelId});
       expect(selVerifs.any((v) => v.journeyItemId == winterCoatId), false);
+
+      // Edit existing checkpoint after creation (rename & switch Full <-> Selective) & reorder stops
+      await repo.updateCheckpoint(
+        checkpointId: cp2,
+        name: 'Updated Return Train Stop',
+        selectiveBagIds: [suitcaseId],
+      );
+      final cp2VerifsUpdated = await repo.watchCheckpointVerifications(cp2).first;
+      expect(cp2VerifsUpdated.map((v) => v.journeyItemId).toSet(), {towelId, winterCoatId});
+
+      await repo.reorderCheckpoints(jId, [selCp, cp2, cp1]);
+      final reordered = await repo.watchCheckpoints(jId).first;
+      expect(reordered.map((c) => c.id).toList(), [selCp, cp2, cp1]);
     });
 
     test('Journey duplication, completion check, backup & invalid import rejection', () async {

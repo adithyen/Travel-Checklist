@@ -2069,6 +2069,48 @@ class TravelRepository {
     return id;
   }
 
+  Future<void> updateCheckpoint({
+    required String checkpointId,
+    required String name,
+    String? location,
+    String? notes,
+    List<String> selectiveBagIds = const [],
+    List<String> selectiveItemIds = const [],
+  }) async {
+    final cp = await (db.select(db.checkpoints)..where((t) => t.id.equals(checkpointId))).getSingleOrNull();
+    if (cp == null) return;
+    final cleanName = name.trim();
+    if (cleanName.isEmpty) return;
+    final parsed = SelectiveCheckpointScope.parse(cp.notes);
+    final nextNotes = SelectiveCheckpointScope.serialize(
+      displayNotes: notes ?? parsed.displayNotes,
+      bagIds: selectiveBagIds,
+      itemIds: selectiveItemIds,
+    );
+    await (db.update(db.checkpoints)..where((t) => t.id.equals(checkpointId))).write(
+      CheckpointsCompanion(
+        name: Value(cleanName),
+        location: Value(location?.trim().isEmpty == true ? null : location?.trim()),
+        notes: Value(nextNotes),
+        updatedAt: Value(DateTime.now().toUtc()),
+      ),
+    );
+    if (cp.completedAt == null) {
+      await syncPendingCheckpointItems(checkpointId);
+    }
+  }
+
+  Future<void> reorderCheckpoints(String journeyId, List<String> orderedIds) async {
+    final now = DateTime.now().toUtc();
+    await db.transaction(() async {
+      for (var i = 0; i < orderedIds.length; i++) {
+        await (db.update(db.checkpoints)
+              ..where((t) => t.id.equals(orderedIds[i]) & t.journeyId.equals(journeyId)))
+            .write(CheckpointsCompanion(sortOrder: Value(i), updatedAt: Value(now)));
+      }
+    });
+  }
+
   Future<void> updateCheckpointSelectiveScope({
     required String checkpointId,
     List<String> selectiveBagIds = const [],

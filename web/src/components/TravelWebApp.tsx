@@ -674,10 +674,10 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
         <div className="w-full max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-7 shadow-xl space-y-5">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
-              <img src="/repack-logo.png" alt="Repack logo" className="h-11 w-11 rounded-xl" />
+              <img src="/repack-logo.png" alt="Repack logo" className="h-14 w-14 object-contain" />
               <div>
                 <h1 className="text-xl font-bold tracking-tight">Repack</h1>
-                <p className="text-xs text-[var(--text-muted)]">v1.0.1 · Zero-Knowledge Travel Checklists</p>
+                <p className="text-xs text-[var(--text-muted)]">v1.0.3 · Zero-Knowledge Travel Checklists</p>
               </div>
             </div>
             <button
@@ -787,7 +787,7 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
         <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-7 shadow-xl space-y-5">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
-              <img src="/repack-logo.png" alt="Repack logo" className="h-10 w-10 rounded-xl" />
+              <img src="/repack-logo.png" alt="Repack logo" className="h-12 w-12 object-contain" />
               <div>
                 <h1 className="text-lg font-bold">Unlock E2EE Vault</h1>
                 <p className="text-xs text-[var(--text-muted)]">Signed in as {user.email}</p>
@@ -844,7 +844,7 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
     <div className="min-h-screen flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <header className="sticky top-0 z-20 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur px-4 lg:px-6 h-14 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <img src="/repack-logo.png" alt="Repack logo" className="h-8 w-8 rounded-lg" />
+          <img src="/repack-logo.png" alt="Repack logo" className="h-10 w-10 object-contain" />
           <span className="font-bold tracking-tight">Repack</span>
           <span className="hidden sm:inline-flex items-center gap-1 rounded-full bg-emerald-500/15 text-emerald-400 px-2.5 py-0.5 text-[11px] font-semibold">
             <Lock className="h-3 w-3" /> E2EE Vault v{vaultVersion ?? 1}
@@ -946,7 +946,7 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
         <main className="lg:col-span-8 xl:col-span-9 space-y-4">
           {!selectedJourney ? (
             <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-12 text-center space-y-3">
-              <img src="/repack-logo.png" alt="Repack" className="h-14 w-14 rounded-2xl mx-auto" />
+              <img src="/repack-logo.png" alt="Repack" className="h-20 w-20 object-contain mx-auto" />
               <h2 className="text-lg font-bold">Select or Create a Journey</h2>
               <p className="text-sm text-[var(--text-muted)] max-w-md mx-auto">
                 Everything in Repack is encrypted client-side with AES-256-GCM before syncing to Neon PostgreSQL—unreadable to the server operator.
@@ -1600,6 +1600,9 @@ function SecondaryModulePanel({
   const [cpSelective, setCpSelective] = useState(false);
   const [cpSelectiveBagIds, setCpSelectiveBagIds] = useState<string[]>([]);
   const [scopeEditingCpId, setScopeEditingCpId] = useState<string | null>(null);
+  const [editingCpId, setEditingCpId] = useState<string | null>(null);
+  const [editingCpName, setEditingCpName] = useState('');
+  const [dragCpId, setDragCpId] = useState<string | null>(null);
 
   const resolveItemsForCp = (bagIds?: string[], itemIds?: string[]) => {
     const active = snapshot.journeyItems.filter(
@@ -2072,11 +2075,58 @@ function SecondaryModulePanel({
             const activeItems = resolveItemsForCp(cp.selectiveBagIds, cp.selectiveItemIds);
             const isSel = (cp.selectiveBagIds?.length ?? 0) > 0 || (cp.selectiveItemIds?.length ?? 0) > 0;
             return (
-              <div key={cp.id} className="space-y-2">
-                <div className="rounded-xl border border-[var(--border-subtle)] p-3 space-y-2">
+              <div
+                key={cp.id}
+                draggable
+                onDragStart={() => setDragCpId(cp.id)}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={() => {
+                  if (!dragCpId || dragCpId === cp.id) return;
+                  const allCps = [...snapshot.checkpoints];
+                  const fromIdx = allCps.findIndex((c) => c.id === dragCpId);
+                  const toIdx = allCps.findIndex((c) => c.id === cp.id);
+                  if (fromIdx < 0 || toIdx < 0) return;
+                  const [moved] = allCps.splice(fromIdx, 1);
+                  allCps.splice(toIdx, 0, moved);
+                  setDragCpId(null);
+                  onSave({ ...snapshot, checkpoints: allCps });
+                }}
+                onDragEnd={() => setDragCpId(null)}
+                className="space-y-2"
+              >
+                <div className={`rounded-xl border p-3 space-y-2 ${dragCpId === cp.id ? 'border-sky-500 opacity-75' : 'border-[var(--border-subtle)]'}`}>
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
                     <div className="flex items-center gap-2">
-                      <span>#{cpIdx + 1} · {cp.name}</span>
+                      <span className="cursor-grab text-[var(--text-muted)]" title="Drag to reorder">⋮⋮</span>
+                      {editingCpId === cp.id ? (
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            value={editingCpName}
+                            onChange={(e) => setEditingCpName(e.target.value)}
+                            className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-xs font-normal"
+                          />
+                          <button
+                            onClick={() => {
+                              if (!editingCpName.trim()) return;
+                              onSave({
+                                ...snapshot,
+                                checkpoints: snapshot.checkpoints.map((c) =>
+                                  c.id === cp.id ? { ...c, name: editingCpName.trim() } : c,
+                                ),
+                              });
+                              setEditingCpId(null);
+                            }}
+                            className="px-2 py-0.5 rounded bg-sky-500 text-slate-950 text-[11px]"
+                          >
+                            Save
+                          </button>
+                          <button onClick={() => setEditingCpId(null)} className="px-2 py-0.5 rounded border border-[var(--border-subtle)] text-[11px] font-normal">
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <span>#{cpIdx + 1} · {cp.name}</span>
+                      )}
                       {isSel && (
                         <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10px] font-semibold">
                           Fresh-up / Selective ({cp.selectiveBagIds?.length ?? 0} bag{(cp.selectiveBagIds?.length ?? 0) === 1 ? '' : 's'})
@@ -2087,6 +2137,16 @@ function SecondaryModulePanel({
                       <span className="text-[var(--text-muted)] font-normal">
                         {verifs.filter((v) => v.status === 'verified').length}/{verifs.length} verified
                       </span>
+                      <button
+                        onClick={() => {
+                          setEditingCpId(cp.id);
+                          setEditingCpName(cp.name);
+                          setScopeEditingCpId(cp.id);
+                        }}
+                        className="px-2 py-0.5 rounded border border-[var(--border-subtle)] text-[11px] font-semibold hover:border-sky-500"
+                      >
+                        Edit Stop
+                      </button>
                       {!cp.completedAt && (
                         <>
                           <button

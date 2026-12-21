@@ -42,10 +42,7 @@ class _JourneysScreenState extends ConsumerState<JourneysScreen>
       appBar: AppBar(
         title: Row(
           children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: Image.asset('assets/repack_logo.png', width: 28, height: 28),
-            ),
+            Image.asset('assets/repack_logo.png', width: 34, height: 34),
             const SizedBox(width: 10),
             const Text('Repack'),
           ],

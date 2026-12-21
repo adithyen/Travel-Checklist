@@ -60,10 +60,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     children: [
                       Row(
                         children: [
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(10),
-                            child: Image.asset('assets/repack_logo.png', width: 38, height: 38),
-                          ),
+                          Image.asset('assets/repack_logo.png', width: 46, height: 46),
                           const SizedBox(width: 12),
                           Expanded(
                             child: Column(

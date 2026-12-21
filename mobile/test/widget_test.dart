@@ -198,6 +198,46 @@ void main() {
       final sc = summaries.firstWhere((s) => s.bag.id == suitcaseId);
       expect(bp.totalGrams, 700); // 600 + 2*50
       expect(sc.totalGrams, 3100); // 3000 + 2*50
+
+      // Edit/delete bags, compartments, and allocated items
+      await repo.addCompartment(bagId: backpackId, name: 'Front Pocket');
+      var comps = await repo.watchCompartmentsForBag(backpackId).first;
+      expect(comps.length, 1);
+      await repo.updateCompartment(compartmentId: comps.first.id, name: 'Top Zip');
+      comps = await repo.watchCompartmentsForBag(backpackId).first;
+      expect(comps.first.name, 'Top Zip');
+
+      await repo.assignItemToBag(
+        journeyItemId: socksId,
+        bagId: backpackId,
+        compartmentId: comps.first.id,
+        quantity: 1,
+      );
+      var liveAllocs = await repo.watchJourneyAllocations(jId).first;
+      final topZipAlloc = liveAllocs.firstWhere((a) => a.compartmentId == comps.first.id);
+      await repo.updateAllocation(
+        allocationId: topZipAlloc.id,
+        bagId: backpackId,
+        compartmentId: comps.first.id,
+        quantity: 3,
+      );
+      liveAllocs = await repo.watchJourneyAllocations(jId).first;
+      expect(liveAllocs.firstWhere((a) => a.id == topZipAlloc.id).quantity, 3);
+
+      await repo.deleteCompartment(comps.first.id);
+      comps = await repo.watchCompartmentsForBag(backpackId).first;
+      expect(comps.isEmpty, true);
+      liveAllocs = await repo.watchJourneyAllocations(jId).first;
+      expect(liveAllocs.firstWhere((a) => a.id == topZipAlloc.id).compartmentId, null);
+
+      await repo.deleteAllocation(topZipAlloc.id);
+      await repo.updateBag(bagId: suitcaseId, name: 'Large Hardcase', maxWeightGrams: 20000);
+      var bagsNow = await repo.watchBags(jId).first;
+      expect(bagsNow.firstWhere((b) => b.id == suitcaseId).name, 'Large Hardcase');
+
+      await repo.deleteBag(suitcaseId);
+      bagsNow = await repo.watchBags(jId).first;
+      expect(bagsNow.any((b) => b.id == suitcaseId), false);
     });
 
     test('Independent checkpoints preserve history after later purchases', () async {
@@ -243,6 +283,35 @@ void main() {
       await repo.deleteCheckpoint(cpMid);
       ordered = await repo.watchCheckpoints(jId).first;
       expect(ordered.map((c) => c.id).toList(), [cp1, cp2]);
+
+      // Selective Repack (Fresh-up stop): add item split across bags directly during addPackingItem
+      final daypackId = await repo.createBag(journeyId: jId, name: 'Daypack');
+      final suitcaseId = await repo.createBag(journeyId: jId, name: 'Big Suitcase');
+      final towelId = await repo.addPackingItem(
+        journeyId: jId,
+        name: 'Face Towel',
+        quantity: 2,
+        bagSplits: [
+          (bagId: daypackId, compartmentId: null, quantity: 1),
+          (bagId: suitcaseId, compartmentId: null, quantity: 1),
+        ],
+      );
+      await repo.toggleOutboundPacked(towelId);
+      final winterCoatId = await repo.addPackingItem(
+        journeyId: jId,
+        name: 'Winter Coat',
+        quantity: 1,
+        bagId: suitcaseId,
+      );
+      await repo.toggleOutboundPacked(winterCoatId);
+      final selCp = await repo.createCheckpoint(
+        journeyId: jId,
+        name: 'Fresh-up Highway Stop',
+        selectiveBagIds: [daypackId],
+      );
+      final selVerifs = await repo.watchCheckpointVerifications(selCp).first;
+      expect(selVerifs.map((v) => v.journeyItemId).toSet(), {towelId});
+      expect(selVerifs.any((v) => v.journeyItemId == winterCoatId), false);
     });
 
     test('Journey duplication, completion check, backup & invalid import rejection', () async {

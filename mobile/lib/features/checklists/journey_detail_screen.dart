@@ -213,9 +213,9 @@ class _JourneyDetailScreenState extends ConsumerState<JourneyDetailScreen> {
                       floatingActionButton: FloatingActionButton.extended(
                         onPressed: () {
                           if (_activeTab == 1) {
-                            _showAcquireDialog(context, repo, journey, categories);
+                            _showAcquireDialog(context, repo, journey, categories, bags);
                           } else {
-                            _showAddPackingDialog(context, repo, categories);
+                            _showAddPackingDialog(context, repo, categories, bags);
                           }
                         },
                         icon: const Icon(Icons.add_rounded),
@@ -875,10 +875,156 @@ class _JourneyDetailScreenState extends ConsumerState<JourneyDetailScreen> {
     }
   }
 
+  Widget _buildInlineBagAssigner({
+    required dynamic repo,
+    required List<Bag> bags,
+    required String mode,
+    required String? singleBagId,
+    required String? singleCompId,
+    required List<({String bagId, String? compId, TextEditingController qtyCtrl})> splits,
+    required void Function(String nextMode) onModeChanged,
+    required void Function(String? bagId, String? compId) onSingleChanged,
+    required VoidCallback onAddSplit,
+    required void Function(int idx) onRemoveSplit,
+    required void Function(int idx, String bagId, String? compId) onUpdateSplit,
+  }) {
+    if (bags.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.only(top: 8),
+        child: Text(
+          'Tip: Add bags in the Bags tab to assign or split items directly here.',
+          style: TextStyle(fontSize: 11, color: AppColors.slate),
+        ),
+      );
+    }
+
+    Widget compDropdown({
+      required String bagId,
+      required String? selectedCompId,
+      required ValueChanged<String?> onChanged,
+    }) {
+      return StreamBuilder<List<Compartment>>(
+        stream: repo.watchCompartmentsForBag(bagId),
+        builder: (_, compSnap) {
+          final comps = compSnap.data ?? const <Compartment>[];
+          final safeVal = comps.any((c) => c.id == selectedCompId) ? selectedCompId : null;
+          return DropdownButtonFormField<String?>(
+            initialValue: safeVal,
+            isExpanded: true,
+            decoration: const InputDecoration(labelText: 'Compartment'),
+            items: [
+              const DropdownMenuItem<String?>(value: null, child: Text('General (No Compartment)')),
+              ...comps.map((c) => DropdownMenuItem<String?>(value: c.id, child: Text(c.name))),
+            ],
+            onChanged: onChanged,
+          );
+        },
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 10),
+        DropdownButtonFormField<String>(
+          initialValue: mode,
+          isExpanded: true,
+          decoration: const InputDecoration(labelText: 'Bag & Compartment Assignment'),
+          items: const [
+            DropdownMenuItem(value: 'none', child: Text('Assign later')),
+            DropdownMenuItem(value: 'single', child: Text('Assign to one Bag / Compartment')),
+            DropdownMenuItem(value: 'split', child: Text('Split across multiple Bags / Compartments')),
+          ],
+          onChanged: (v) => onModeChanged(v ?? 'none'),
+        ),
+        if (mode == 'single' && singleBagId != null) ...[
+          const SizedBox(height: 8),
+          DropdownButtonFormField<String>(
+            initialValue: singleBagId,
+            isExpanded: true,
+            decoration: const InputDecoration(labelText: 'Bag'),
+            items: bags.map((b) => DropdownMenuItem(value: b.id, child: Text(b.name))).toList(),
+            onChanged: (v) {
+              if (v != null) onSingleChanged(v, null);
+            },
+          ),
+          const SizedBox(height: 8),
+          compDropdown(
+            bagId: singleBagId,
+            selectedCompId: singleCompId,
+            onChanged: (c) => onSingleChanged(singleBagId, c),
+          ),
+        ],
+        if (mode == 'split') ...[
+          const SizedBox(height: 8),
+          for (var i = 0; i < splits.length; i++)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: Colors.grey.withValues(alpha: 0.3)),
+                ),
+                child: Column(
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          flex: 2,
+                          child: DropdownButtonFormField<String>(
+                            initialValue: splits[i].bagId,
+                            isExpanded: true,
+                            decoration: InputDecoration(labelText: 'Bag #${i + 1}'),
+                            items: bags.map((b) => DropdownMenuItem(value: b.id, child: Text(b.name))).toList(),
+                            onChanged: (v) {
+                              if (v != null) onUpdateSplit(i, v, null);
+                            },
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: TextField(
+                            controller: splits[i].qtyCtrl,
+                            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                            decoration: const InputDecoration(labelText: 'Qty'),
+                          ),
+                        ),
+                        if (splits.length > 1)
+                          IconButton(
+                            icon: const Icon(Icons.close_rounded, size: 18),
+                            onPressed: () => onRemoveSplit(i),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    compDropdown(
+                      bagId: splits[i].bagId,
+                      selectedCompId: splits[i].compId,
+                      onChanged: (c) => onUpdateSplit(i, splits[i].bagId, c),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: onAddSplit,
+              icon: const Icon(Icons.add_rounded, size: 16),
+              label: const Text('Add Bag Split'),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
   Future<void> _showAddPackingDialog(
     BuildContext context,
     dynamic repo,
     List<Category> categories,
+    List<Bag> bags,
   ) async {
     final nameCtrl = TextEditingController();
     final qtyCtrl = TextEditingController(text: '1');
@@ -888,6 +1034,12 @@ class _JourneyDetailScreenState extends ConsumerState<JourneyDetailScreen> {
     var itemType = 'reusable';
     var returnReq = 'must_return';
     var lastMinute = false;
+    var assignMode = 'none';
+    String? singleBagId = bags.isNotEmpty ? bags.first.id : null;
+    String? singleCompId;
+    final splits = <({String bagId, String? compId, TextEditingController qtyCtrl})>[
+      if (bags.isNotEmpty) (bagId: bags.first.id, compId: null, qtyCtrl: TextEditingController(text: '1')),
+    ];
 
     final ok = await showDialog<bool>(
       context: context,
@@ -974,6 +1126,26 @@ class _JourneyDetailScreenState extends ConsumerState<JourneyDetailScreen> {
                   ],
                   onChanged: (v) => setS(() => returnReq = v ?? 'must_return'),
                 ),
+                _buildInlineBagAssigner(
+                  repo: repo,
+                  bags: bags,
+                  mode: assignMode,
+                  singleBagId: singleBagId,
+                  singleCompId: singleCompId,
+                  splits: splits,
+                  onModeChanged: (m) => setS(() => assignMode = m),
+                  onSingleChanged: (b, c) => setS(() {
+                    singleBagId = b;
+                    singleCompId = c;
+                  }),
+                  onAddSplit: () => setS(() {
+                    splits.add((bagId: bags.first.id, compId: null, qtyCtrl: TextEditingController(text: '1')));
+                  }),
+                  onRemoveSplit: (i) => setS(() => splits.removeAt(i)),
+                  onUpdateSplit: (i, b, c) => setS(() {
+                    splits[i] = (bagId: b, compId: c, qtyCtrl: splits[i].qtyCtrl);
+                  }),
+                ),
                 CheckboxListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Last-minute packing item'),
@@ -992,16 +1164,28 @@ class _JourneyDetailScreenState extends ConsumerState<JourneyDetailScreen> {
     );
 
     if (ok == true && nameCtrl.text.trim().isNotEmpty) {
+      final qty = double.tryParse(qtyCtrl.text.trim()) ?? 1.0;
       await repo.addPackingItem(
         journeyId: widget.journeyId,
         name: nameCtrl.text,
         categoryId: catId,
-        quantity: double.tryParse(qtyCtrl.text.trim()) ?? 1.0,
+        quantity: qty,
         unit: unit,
         itemType: itemType,
         priority: priority,
         returnRequirement: returnReq,
         isLastMinute: lastMinute,
+        bagId: assignMode == 'single' ? singleBagId : null,
+        compartmentId: assignMode == 'single' ? singleCompId : null,
+        bagSplits: assignMode == 'split'
+            ? splits
+                .map((s) => (
+                      bagId: s.bagId,
+                      compartmentId: s.compId,
+                      quantity: double.tryParse(s.qtyCtrl.text.trim()) ?? 1.0,
+                    ))
+                .toList()
+            : null,
       );
     }
   }
@@ -1011,6 +1195,7 @@ class _JourneyDetailScreenState extends ConsumerState<JourneyDetailScreen> {
     dynamic repo,
     Journey journey,
     List<Category> categories,
+    List<Bag> bags,
   ) async {
     final nameCtrl = TextEditingController();
     final qtyCtrl = TextEditingController(text: '1');
@@ -1022,6 +1207,12 @@ class _JourneyDetailScreenState extends ConsumerState<JourneyDetailScreen> {
     var returnReq = 'must_return';
     var itemType = 'reusable';
     var recordExp = journey.expenseTrackingEnabled;
+    var assignMode = 'none';
+    String? singleBagId = bags.isNotEmpty ? bags.first.id : null;
+    String? singleCompId;
+    final splits = <({String bagId, String? compId, TextEditingController qtyCtrl})>[
+      if (bags.isNotEmpty) (bagId: bags.first.id, compId: null, qtyCtrl: TextEditingController(text: '1')),
+    ];
 
     final ok = await showDialog<bool>(
       context: context,
@@ -1105,6 +1296,26 @@ class _JourneyDetailScreenState extends ConsumerState<JourneyDetailScreen> {
                   ],
                   onChanged: (v) => setS(() => returnReq = v ?? 'must_return'),
                 ),
+                _buildInlineBagAssigner(
+                  repo: repo,
+                  bags: bags,
+                  mode: assignMode,
+                  singleBagId: singleBagId,
+                  singleCompId: singleCompId,
+                  splits: splits,
+                  onModeChanged: (m) => setS(() => assignMode = m),
+                  onSingleChanged: (b, c) => setS(() {
+                    singleBagId = b;
+                    singleCompId = c;
+                  }),
+                  onAddSplit: () => setS(() {
+                    splits.add((bagId: bags.first.id, compId: null, qtyCtrl: TextEditingController(text: '1')));
+                  }),
+                  onRemoveSplit: (i) => setS(() => splits.removeAt(i)),
+                  onUpdateSplit: (i, b, c) => setS(() {
+                    splits[i] = (bagId: b, compId: c, qtyCtrl: splits[i].qtyCtrl);
+                  }),
+                ),
                 CheckboxListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Record expense automatically'),
@@ -1136,6 +1347,17 @@ class _JourneyDetailScreenState extends ConsumerState<JourneyDetailScreen> {
         currency: journey.currency,
         merchant: merchantCtrl.text,
         recordExpense: recordExp,
+        bagId: assignMode == 'single' ? singleBagId : null,
+        compartmentId: assignMode == 'single' ? singleCompId : null,
+        bagSplits: assignMode == 'split'
+            ? splits
+                .map((s) => (
+                      bagId: s.bagId,
+                      compartmentId: s.compId,
+                      quantity: double.tryParse(s.qtyCtrl.text.trim()) ?? 1.0,
+                    ))
+                .toList()
+            : null,
       );
     }
   }

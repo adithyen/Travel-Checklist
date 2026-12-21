@@ -97,6 +97,8 @@ interface CheckpointRow {
   totalExpectedItemsSnapshot?: number | null;
   verifiedItemsSnapshot?: number | null;
   missingItemsSnapshot?: number | null;
+  selectiveBagIds?: string[];
+  selectiveItemIds?: string[];
 }
 
 interface VerificationRow {
@@ -151,14 +153,29 @@ interface EventRow {
   occurredAt: string;
 }
 
+interface CompartmentRow {
+  id: string;
+  bagId: string;
+  name: string;
+}
+
+interface AllocationRow {
+  id: string;
+  journeyItemId: string;
+  bagId: string;
+  compartmentId?: string | null;
+  quantity: number;
+}
+
 interface EncryptedVaultSnapshot {
   app: 'TravelChecklist';
   schemaVersion: number;
   exportedAt: string;
   journeys: JourneyRow[];
   bags: BagRow[];
+  compartments?: CompartmentRow[];
   journeyItems: JourneyItemRow[];
-  itemAllocations: Array<{ id: string; journeyItemId: string; bagId: string; quantity: number }>;
+  itemAllocations: AllocationRow[];
   checkpoints: CheckpointRow[];
   checkpointVerifications: VerificationRow[];
   shoppingItems: ShoppingRow[];
@@ -175,6 +192,7 @@ function emptySnapshot(): EncryptedVaultSnapshot {
     exportedAt: new Date().toISOString(),
     journeys: [],
     bags: [],
+    compartments: [],
     journeyItems: [],
     itemAllocations: [],
     checkpoints: [],
@@ -209,6 +227,7 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
 
   // Modals
   const [showNewTrip, setShowNewTrip] = useState(false);
+  const [showAddItemModal, setShowAddItemModal] = useState(false);
   const [showAcquireModal, setShowAcquireModal] = useState(false);
   const [showBulkModal, setShowBulkModal] = useState(false);
   const [activeItemModal, setActiveItemModal] = useState<JourneyItemRow | null>(null);
@@ -1121,18 +1140,25 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
 
                 {coreTab === 'packing' && (
                   <div className="space-y-3">
-                    <form onSubmit={handleQuickAdd} className="flex gap-2">
+                    <form onSubmit={handleQuickAdd} className="flex flex-wrap gap-2">
                       <input
                         value={quickAddName}
                         onChange={(e) => setQuickAddName(e.target.value)}
                         placeholder="Quick add item to pack from home..."
-                        className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm outline-none focus:border-sky-500"
+                        className="flex-1 min-w-[200px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-sm outline-none focus:border-sky-500"
                       />
                       <button
                         type="submit"
-                        className="rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold px-4 text-sm cursor-pointer"
+                        className="rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold px-4 py-2 text-sm cursor-pointer"
                       >
-                        Add
+                        Quick Add
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowAddItemModal(true)}
+                        className="rounded-xl border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 font-semibold px-3.5 py-2 text-xs cursor-pointer inline-flex items-center gap-1"
+                      >
+                        <Plus className="h-3.5 w-3.5" /> Add Item + Split Bags
                       </button>
                     </form>
 
@@ -1308,24 +1334,28 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
           item={activeItemModal}
           events={journeyEvents.filter((e) => e.journeyItemId === activeItemModal.id)}
           bags={journeyBags}
+          compartments={snapshot.compartments ?? []}
           onClose={() => setActiveItemModal(null)}
           onAction={(action, extra) => mutateItem(activeItemModal.id, action, extra)}
           onDelete={async () => {
             await persistEncryptedSnapshot({
               ...snapshot,
               journeyItems: snapshot.journeyItems.filter((i) => i.id !== activeItemModal.id),
+              itemAllocations: snapshot.itemAllocations.filter((a) => a.journeyItemId !== activeItemModal.id),
             });
             setActiveItemModal(null);
           }}
-          onAllocateBag={async (bagId, quantity) => {
+          onAllocateBag={async (bagId, compartmentId, quantity) => {
             await persistEncryptedSnapshot({
               ...snapshot,
               itemAllocations: [
-                ...snapshot.itemAllocations.filter((a) => !(a.journeyItemId === activeItemModal.id && a.bagId === bagId)),
-                { id: crypto.randomUUID(), journeyItemId: activeItemModal.id, bagId, quantity },
+                ...snapshot.itemAllocations.filter(
+                  (a) => !(a.journeyItemId === activeItemModal.id && a.bagId === bagId && (a.compartmentId ?? null) === (compartmentId ?? null)),
+                ),
+                { id: crypto.randomUUID(), journeyItemId: activeItemModal.id, bagId, compartmentId: compartmentId ?? null, quantity },
               ],
             });
-            showToast('Updated bag assignment');
+            showToast('Updated bag & compartment assignment');
           }}
         />
       )}
@@ -1345,9 +1375,64 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
         />
       )}
 
+      {showAddItemModal && selectedJourney && (
+        <AddPackingItemModal
+          bags={journeyBags}
+          compartments={snapshot.compartments ?? []}
+          onClose={() => setShowAddItemModal(false)}
+          onSave={async (payload) => {
+            const now = new Date().toISOString();
+            const itemId = crypto.randomUUID();
+            const newItem: JourneyItemRow = {
+              id: itemId,
+              journeyId: selectedJourney.id,
+              name: payload.name,
+              categoryId: 'cat_misc',
+              unit: payload.unit,
+              itemType: payload.itemType,
+              priority: payload.priority,
+              source: 'home',
+              returnRequirement: payload.returnRequirement,
+              ownerType: 'self',
+              isLastMinute: false,
+              plannedQty: payload.quantity,
+              packedOutboundQty: 0,
+              acquiredQty: 0,
+              consumedQty: 0,
+              discardedQty: 0,
+              giftedQty: 0,
+              leftBehindQty: 0,
+              returnedToOwnerQty: 0,
+              lostQty: 0,
+              damagedQty: 0,
+              lentQty: 0,
+              packedReturnQty: 0,
+              verifiedHomeQty: 0,
+              createdAt: now,
+              updatedAt: now,
+            };
+            const newAllocs: AllocationRow[] = payload.splits.map((s) => ({
+              id: crypto.randomUUID(),
+              journeyItemId: itemId,
+              bagId: s.bagId,
+              compartmentId: s.compartmentId ?? null,
+              quantity: Math.max(0.01, s.quantity),
+            }));
+            setShowAddItemModal(false);
+            await persistEncryptedSnapshot({
+              ...snapshot,
+              journeyItems: [...snapshot.journeyItems, newItem],
+              itemAllocations: [...snapshot.itemAllocations, ...newAllocs],
+            });
+          }}
+        />
+      )}
+
       {showAcquireModal && selectedJourney && (
         <AcquireItemModal
           currency={selectedJourney.currency}
+          bags={journeyBags}
+          compartments={snapshot.compartments ?? []}
           onClose={() => setShowAcquireModal(false)}
           onSave={async (payload) => {
             const now = new Date().toISOString();
@@ -1399,10 +1484,19 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
                     },
                   ]
                 : snapshot.expenses;
+            const splitsRaw = (payload.splits as Array<{ bagId: string; compartmentId: string | null; quantity: number }>) ?? [];
+            const newAllocs: AllocationRow[] = splitsRaw.map((s) => ({
+              id: crypto.randomUUID(),
+              journeyItemId: itemId,
+              bagId: s.bagId,
+              compartmentId: s.compartmentId ?? null,
+              quantity: Math.max(0.01, s.quantity),
+            }));
             setShowAcquireModal(false);
             await persistEncryptedSnapshot({
               ...snapshot,
               journeyItems: [...snapshot.journeyItems, newItem],
+              itemAllocations: [...snapshot.itemAllocations, ...newAllocs],
               expenses: nextExpenses,
             });
           }}
@@ -1483,80 +1577,512 @@ function SecondaryModulePanel({
 }) {
   const [textA, setTextA] = useState('');
   const [numA, setNumA] = useState('');
+  const [bagCompsInput, setBagCompsInput] = useState('');
+  const [bagTypeInput, setBagTypeInput] = useState('Backpack');
+  const [editingBagId, setEditingBagId] = useState<string | null>(null);
+  const [newCompByBag, setNewCompByBag] = useState<Record<string, string>>({});
+  const [editingCompId, setEditingCompId] = useState<string | null>(null);
+  const [editingCompName, setEditingCompName] = useState('');
+  const [assigningForBag, setAssigningForBag] = useState<{ bagId: string; compartmentId: string | null } | null>(null);
+  const [assignItemId, setAssignItemId] = useState('');
+  const [assignQty, setAssignQty] = useState('1');
+  const [editingAllocId, setEditingAllocId] = useState<string | null>(null);
+  const [editAllocBagId, setEditAllocBagId] = useState('');
+  const [editAllocCompId, setEditAllocCompId] = useState<string>('');
+  const [editAllocQty, setEditAllocQty] = useState('1');
+
+  const allComps = snapshot.compartments ?? [];
+  const activeJourneyItems = snapshot.journeyItems.filter(
+    (i) => i.journeyId === journey.id && computeInventory(i).availableActiveQty > 1e-6,
+  );
+  const itemById = new Map(snapshot.journeyItems.map((i) => [i.id, i]));
+
+  const [cpSelective, setCpSelective] = useState(false);
+  const [cpSelectiveBagIds, setCpSelectiveBagIds] = useState<string[]>([]);
+  const [scopeEditingCpId, setScopeEditingCpId] = useState<string | null>(null);
+
+  const resolveItemsForCp = (bagIds?: string[], itemIds?: string[]) => {
+    const active = snapshot.journeyItems.filter(
+      (i) => i.journeyId === journey.id && computeInventory(i).availableActiveQty > 1e-6,
+    );
+    const bSet = new Set(bagIds ?? []);
+    const iSet = new Set(itemIds ?? []);
+    if (bSet.size === 0 && iSet.size === 0) return active;
+    const bagMatched = new Set(
+      snapshot.itemAllocations.filter((a) => bSet.has(a.bagId)).map((a) => a.journeyItemId),
+    );
+    return active.filter((i) => iSet.has(i.id) || bagMatched.has(i.id));
+  };
 
   return (
     <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4">
       {panel === 'bags' && (
         <>
-          <h3 className="font-bold text-sm">Luggage Containers</h3>
+          <h3 className="font-bold text-sm">Luggage &amp; Compartments (View, Edit, Move &amp; Delete)</h3>
           <div className="flex flex-wrap gap-2">
             <input value={textA} onChange={(e) => setTextA(e.target.value)} placeholder="Bag name (e.g., Suitcase)" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs" />
-            <input value={numA} onChange={(e) => setNumA(e.target.value)} type="number" placeholder="Max kg (optional)" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs w-36" />
+            <select value={bagTypeInput} onChange={(e) => setBagTypeInput(e.target.value)} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs">
+              {['Backpack', 'Suitcase', 'Duffel', 'Laptop Bag', 'Pouch', 'Tote'].map((t) => <option key={t} value={t}>{t}</option>)}
+            </select>
+            <input value={numA} onChange={(e) => setNumA(e.target.value)} type="number" step="any" placeholder="Max kg (optional)" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs w-32" />
+            {!editingBagId && (
+              <input value={bagCompsInput} onChange={(e) => setBagCompsInput(e.target.value)} placeholder="Compartments (comma separated)" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs flex-1 min-w-[180px]" />
+            )}
             <button
               onClick={() => {
                 if (!textA.trim()) return;
-                const id = crypto.randomUUID();
-                onSave({
-                  ...snapshot,
-                  bags: [...snapshot.bags, { id, journeyId: journey.id, name: textA.trim(), bagType: 'Backpack', maxWeightGrams: numA ? Number(numA) * 1000 : null, isCabin: true, status: 'ok', qrToken: `TC-BAG-${id}` }],
-                });
+                if (editingBagId) {
+                  onSave({
+                    ...snapshot,
+                    bags: snapshot.bags.map((b) =>
+                      b.id === editingBagId
+                        ? { ...b, name: textA.trim(), bagType: bagTypeInput, maxWeightGrams: numA ? Number(numA) * 1000 : null }
+                        : b,
+                    ),
+                  });
+                  setEditingBagId(null);
+                } else {
+                  const id = crypto.randomUUID();
+                  const addedComps: CompartmentRow[] = bagCompsInput
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean)
+                    .map((name) => ({ id: crypto.randomUUID(), bagId: id, name }));
+                  onSave({
+                    ...snapshot,
+                    bags: [...snapshot.bags, { id, journeyId: journey.id, name: textA.trim(), bagType: bagTypeInput, maxWeightGrams: numA ? Number(numA) * 1000 : null, isCabin: true, status: 'ok', qrToken: `TC-BAG-${id}` }],
+                    compartments: [...allComps, ...addedComps],
+                  });
+                }
                 setTextA('');
                 setNumA('');
+                setBagCompsInput('');
               }}
               className="rounded-xl bg-sky-500 text-slate-950 font-semibold px-3 py-1.5 text-xs"
             >
-              Add Bag
+              {editingBagId ? 'Save Bag' : 'Add Bag'}
             </button>
+            {editingBagId && (
+              <button
+                onClick={() => {
+                  setEditingBagId(null);
+                  setTextA('');
+                  setNumA('');
+                }}
+                className="rounded-xl border border-[var(--border-subtle)] px-3 py-1.5 text-xs"
+              >
+                Cancel
+              </button>
+            )}
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {bags.map((b) => (
-              <div key={b.id} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3 text-xs">
-                <div className="font-bold">{b.name}</div>
-                <div className="text-[var(--text-muted)]">{b.bagType}</div>
-              </div>
-            ))}
+          <div className="space-y-3">
+            {bags.map((b) => {
+              const bagComps = allComps.filter((c) => c.bagId === b.id);
+              const bagCompIds = new Set(bagComps.map((c) => c.id));
+              const bagAllocs = snapshot.itemAllocations.filter((a) => a.bagId === b.id);
+              const generalAllocs = bagAllocs.filter((a) => !a.compartmentId || !bagCompIds.has(a.compartmentId));
+
+              const renderAllocList = (list: AllocationRow[]) =>
+                list.length === 0 ? (
+                  <div className="text-[11px] text-[var(--text-muted)]">No items assigned here yet.</div>
+                ) : (
+                  <div className="space-y-1">
+                    {list.map((a) => {
+                      const item = itemById.get(a.journeyItemId);
+                      if (!item) return null;
+                      if (editingAllocId === a.id) {
+                        const targetComps = allComps.filter((c) => c.bagId === editAllocBagId);
+                        return (
+                          <div key={a.id} className="flex flex-wrap items-center gap-1.5 py-1 text-xs">
+                            <span className="font-semibold">{item.name}:</span>
+                            <select
+                              value={editAllocBagId}
+                              onChange={(e) => {
+                                setEditAllocBagId(e.target.value);
+                                setEditAllocCompId('');
+                              }}
+                              className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px]"
+                            >
+                              {bags.map((bg) => <option key={bg.id} value={bg.id}>{bg.name}</option>)}
+                            </select>
+                            <select
+                              value={editAllocCompId}
+                              onChange={(e) => setEditAllocCompId(e.target.value)}
+                              className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px]"
+                            >
+                              <option value="">General (No Compartment)</option>
+                              {targetComps.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                            </select>
+                            <input
+                              type="number"
+                              step="any"
+                              value={editAllocQty}
+                              onChange={(e) => setEditAllocQty(e.target.value)}
+                              className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px]"
+                            />
+                            <button
+                              onClick={() => {
+                                onSave({
+                                  ...snapshot,
+                                  itemAllocations: snapshot.itemAllocations.map((x) =>
+                                    x.id === a.id
+                                      ? { ...x, bagId: editAllocBagId, compartmentId: editAllocCompId || null, quantity: Math.max(0.01, Number(editAllocQty) || 1) }
+                                      : x,
+                                  ),
+                                });
+                                setEditingAllocId(null);
+                              }}
+                              className="rounded bg-sky-500 text-slate-950 font-semibold px-2 py-0.5 text-[11px]"
+                            >
+                              Save
+                            </button>
+                            <button onClick={() => setEditingAllocId(null)} className="rounded border border-[var(--border-subtle)] px-2 py-0.5 text-[11px]">
+                              Cancel
+                            </button>
+                          </div>
+                        );
+                      }
+                      return (
+                        <div key={a.id} className="flex items-center justify-between gap-2 text-xs py-0.5">
+                          <span>
+                            {item.name} <span className="text-[var(--text-muted)]">({formatQty(a.quantity, item.unit)})</span>
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              onClick={() => {
+                                setEditingAllocId(a.id);
+                                setEditAllocBagId(a.bagId);
+                                setEditAllocCompId(a.compartmentId ?? '');
+                                setEditAllocQty(String(a.quantity));
+                              }}
+                              className="text-[11px] text-sky-400 hover:underline"
+                            >
+                              Edit / Move
+                            </button>
+                            <button
+                              onClick={() =>
+                                onSave({
+                                  ...snapshot,
+                                  itemAllocations: snapshot.itemAllocations.filter((x) => x.id !== a.id),
+                                })
+                              }
+                              className="text-[11px] text-red-400 hover:underline"
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+
+              return (
+                <div key={b.id} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5 text-xs space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="font-bold text-sm">{b.name}</span>{' '}
+                      <span className="text-[var(--text-muted)]">
+                        · {b.bagType}{b.maxWeightGrams ? ` · Max ${(b.maxWeightGrams / 1000).toFixed(1)} kg` : ''} · {bagAllocs.length} item(s)
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => {
+                          setEditingBagId(b.id);
+                          setTextA(b.name);
+                          setBagTypeInput(b.bagType);
+                          setNumA(b.maxWeightGrams ? String(b.maxWeightGrams / 1000) : '');
+                        }}
+                        className="px-2 py-0.5 rounded border border-[var(--border-subtle)] text-[11px] hover:border-sky-500"
+                      >
+                        Edit Bag
+                      </button>
+                      <button
+                        onClick={() =>
+                          onSave({
+                            ...snapshot,
+                            bags: snapshot.bags.filter((x) => x.id !== b.id),
+                            compartments: allComps.filter((c) => c.bagId !== b.id),
+                            itemAllocations: snapshot.itemAllocations.filter((a) => a.bagId !== b.id),
+                          })
+                        }
+                        className="px-2 py-0.5 rounded border border-red-500/40 text-red-400 text-[11px]"
+                      >
+                        Delete Bag
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Add compartment inline */}
+                  <div className="flex flex-wrap gap-1.5">
+                    <input
+                      value={newCompByBag[b.id] ?? ''}
+                      onChange={(e) => setNewCompByBag({ ...newCompByBag, [b.id]: e.target.value })}
+                      placeholder="New compartment (e.g., Front Zip)"
+                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] flex-1 min-w-[160px]"
+                    />
+                    <button
+                      onClick={() => {
+                        const cName = (newCompByBag[b.id] ?? '').trim();
+                        if (!cName) return;
+                        onSave({
+                          ...snapshot,
+                          compartments: [...allComps, { id: crypto.randomUUID(), bagId: b.id, name: cName }],
+                        });
+                        setNewCompByBag({ ...newCompByBag, [b.id]: '' });
+                      }}
+                      className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] font-semibold hover:border-sky-500"
+                    >
+                      + Compartment
+                    </button>
+                  </div>
+
+                  {/* Assign item inline picker when open for this bag */}
+                  {assigningForBag?.bagId === b.id && activeJourneyItems.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/5 p-2">
+                      <select
+                        value={assignItemId || activeJourneyItems[0].id}
+                        onChange={(e) => setAssignItemId(e.target.value)}
+                        className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px]"
+                      >
+                        {activeJourneyItems.map((it) => (
+                          <option key={it.id} value={it.id}>{it.name} ({formatQty(computeInventory(it).availableActiveQty, it.unit)})</option>
+                        ))}
+                      </select>
+                      <input
+                        type="number"
+                        step="any"
+                        value={assignQty}
+                        onChange={(e) => setAssignQty(e.target.value)}
+                        className="w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px]"
+                        placeholder="Qty"
+                      />
+                      <button
+                        onClick={() => {
+                          const targetItemId = assignItemId || activeJourneyItems[0].id;
+                          const targetCompId = assigningForBag.compartmentId;
+                          onSave({
+                            ...snapshot,
+                            itemAllocations: [
+                              ...snapshot.itemAllocations.filter(
+                                (a) => !(a.journeyItemId === targetItemId && a.bagId === b.id && (a.compartmentId ?? null) === targetCompId),
+                              ),
+                              {
+                                id: crypto.randomUUID(),
+                                journeyItemId: targetItemId,
+                                bagId: b.id,
+                                compartmentId: targetCompId,
+                                quantity: Math.max(0.01, Number(assignQty) || 1),
+                              },
+                            ],
+                          });
+                          setAssigningForBag(null);
+                        }}
+                        className="rounded bg-sky-500 text-slate-950 font-semibold px-2.5 py-1 text-[11px]"
+                      >
+                        Put Here
+                      </button>
+                      <button onClick={() => setAssigningForBag(null)} className="rounded border border-[var(--border-subtle)] px-2 py-1 text-[11px]">
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Compartment-by-Compartment Breakdown */}
+                  <div className="space-y-2">
+                    {bagComps.map((c) => {
+                      const compAllocs = bagAllocs.filter((a) => a.compartmentId === c.id);
+                      return (
+                        <div key={c.id} className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            {editingCompId === c.id ? (
+                              <div className="flex items-center gap-1.5 flex-1">
+                                <input
+                                  value={editingCompName}
+                                  onChange={(e) => setEditingCompName(e.target.value)}
+                                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-xs flex-1"
+                                />
+                                <button
+                                  onClick={() => {
+                                    if (!editingCompName.trim()) return;
+                                    onSave({
+                                      ...snapshot,
+                                      compartments: allComps.map((x) => (x.id === c.id ? { ...x, name: editingCompName.trim() } : x)),
+                                    });
+                                    setEditingCompId(null);
+                                  }}
+                                  className="rounded bg-sky-500 text-slate-950 font-semibold px-2 py-0.5 text-[11px]"
+                                >
+                                  Save
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="font-semibold text-xs">{c.name} ({compAllocs.length})</span>
+                            )}
+                            <div className="flex items-center gap-2">
+                              {activeJourneyItems.length > 0 && (
+                                <button
+                                  onClick={() => {
+                                    setAssignItemId(activeJourneyItems[0].id);
+                                    setAssignQty('1');
+                                    setAssigningForBag({ bagId: b.id, compartmentId: c.id });
+                                  }}
+                                  className="text-[11px] text-sky-400 hover:underline"
+                                >
+                                  + Put Item
+                                </button>
+                              )}
+                              <button
+                                onClick={() => {
+                                  setEditingCompId(c.id);
+                                  setEditingCompName(c.name);
+                                }}
+                                className="text-[11px] text-[var(--text-muted)] hover:underline"
+                              >
+                                Rename
+                              </button>
+                              <button
+                                onClick={() =>
+                                  onSave({
+                                    ...snapshot,
+                                    compartments: allComps.filter((x) => x.id !== c.id),
+                                    itemAllocations: snapshot.itemAllocations.map((a) =>
+                                      a.compartmentId === c.id ? { ...a, compartmentId: null } : a,
+                                    ),
+                                  })
+                                }
+                                className="text-[11px] text-red-400 hover:underline"
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+                          {renderAllocList(compAllocs)}
+                        </div>
+                      );
+                    })}
+
+                    {(generalAllocs.length > 0 || bagComps.length === 0) && (
+                      <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-xs">
+                            {bagComps.length === 0 ? `Bag Contents (${generalAllocs.length})` : `General / No Compartment (${generalAllocs.length})`}
+                          </span>
+                          {activeJourneyItems.length > 0 && (
+                            <button
+                              onClick={() => {
+                                setAssignItemId(activeJourneyItems[0].id);
+                                setAssignQty('1');
+                                setAssigningForBag({ bagId: b.id, compartmentId: null });
+                              }}
+                              className="text-[11px] text-sky-400 hover:underline"
+                            >
+                              + Put Item
+                            </button>
+                          )}
+                        </div>
+                        {renderAllocList(generalAllocs)}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </>
       )}
 
       {panel === 'checkpoints' && (
         <>
-          <h3 className="font-bold text-sm">Repack Checkpoints (Insert, Reorder & Remove Stops)</h3>
-          <div className="flex flex-wrap gap-2">
-            <input value={textA} onChange={(e) => setTextA(e.target.value)} placeholder="e.g., Repack: Leaving Hotel C" className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs" />
-            <button
-              onClick={() => {
-                if (!textA.trim()) return;
-                const cpId = crypto.randomUUID();
-                const active = snapshot.journeyItems.filter((i) => i.journeyId === journey.id && computeInventory(i).availableActiveQty > 1e-6);
-                const verifs: VerificationRow[] = active.map((i) => ({
-                  id: crypto.randomUUID(),
-                  checkpointId: cpId,
-                  journeyItemId: i.id,
-                  itemNameSnapshot: i.name,
-                  expectedQtySnapshot: computeInventory(i).availableActiveQty,
-                  status: 'pending',
-                }));
-                onSave({
-                  ...snapshot,
-                  checkpoints: [...snapshot.checkpoints, { id: cpId, journeyId: journey.id, name: textA.trim(), totalExpectedItemsSnapshot: verifs.length, verifiedItemsSnapshot: 0, missingItemsSnapshot: 0 }],
-                  checkpointVerifications: [...snapshot.checkpointVerifications, ...verifs],
-                });
-                setTextA('');
-              }}
-              className="rounded-xl bg-sky-500 text-slate-950 font-semibold px-3 py-1.5 text-xs"
-            >
-              Add Stop at End
-            </button>
+          <h3 className="font-bold text-sm">Repack Checkpoints (Full &amp; Selective Fresh-up Stops)</h3>
+          <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/30 p-3">
+            <div className="flex flex-wrap gap-2">
+              <input value={textA} onChange={(e) => setTextA(e.target.value)} placeholder="e.g., Fresh-up Stop / Leaving Hotel C" className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs" />
+              <button
+                onClick={() => {
+                  if (!textA.trim()) return;
+                  const cpId = crypto.randomUUID();
+                  const selBags = cpSelective ? cpSelectiveBagIds : [];
+                  const matched = resolveItemsForCp(selBags, []);
+                  const verifs: VerificationRow[] = matched.map((i) => ({
+                    id: crypto.randomUUID(),
+                    checkpointId: cpId,
+                    journeyItemId: i.id,
+                    itemNameSnapshot: i.name,
+                    expectedQtySnapshot: computeInventory(i).availableActiveQty,
+                    status: 'pending',
+                  }));
+                  onSave({
+                    ...snapshot,
+                    checkpoints: [
+                      ...snapshot.checkpoints,
+                      {
+                        id: cpId,
+                        journeyId: journey.id,
+                        name: textA.trim(),
+                        selectiveBagIds: selBags,
+                        selectiveItemIds: [],
+                        totalExpectedItemsSnapshot: verifs.length,
+                        verifiedItemsSnapshot: 0,
+                        missingItemsSnapshot: 0,
+                      },
+                    ],
+                    checkpointVerifications: [...snapshot.checkpointVerifications, ...verifs],
+                  });
+                  setTextA('');
+                  setCpSelective(false);
+                  setCpSelectiveBagIds([]);
+                }}
+                className="rounded-xl bg-sky-500 text-slate-950 font-semibold px-3 py-1.5 text-xs"
+              >
+                Add Stop at End
+              </button>
+            </div>
+            <label className="flex items-center gap-2 text-xs text-[var(--text-muted)] cursor-pointer">
+              <input type="checkbox" checked={cpSelective} onChange={(e) => setCpSelective(e.target.checked)} />
+              Selective Repack (Fresh-up stop — verify only opened bags instead of all luggage)
+            </label>
+            {cpSelective && (
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {bags.length === 0 ? (
+                  <span className="text-[11px] text-[var(--text-muted)]">No bags yet — add bags in Luggage &amp; Compartments first.</span>
+                ) : (
+                  bags.map((b) => {
+                    const checked = cpSelectiveBagIds.includes(b.id);
+                    return (
+                      <button
+                        type="button"
+                        key={b.id}
+                        onClick={() =>
+                          setCpSelectiveBagIds((prev) => (checked ? prev.filter((id) => id !== b.id) : [...prev, b.id]))
+                        }
+                        className={`px-2.5 py-1 rounded-lg border text-[11px] ${checked ? 'border-amber-400 bg-amber-400/15 text-amber-300 font-semibold' : 'border-[var(--border-subtle)] text-[var(--text-muted)]'}`}
+                      >
+                        {checked ? '✓ ' : ''}{b.name}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            )}
           </div>
           {checkpoints.map((cp, cpIdx) => {
             const verifs = snapshot.checkpointVerifications.filter((v) => v.checkpointId === cp.id);
-            const activeItems = snapshot.journeyItems.filter((i) => i.journeyId === journey.id && computeInventory(i).availableActiveQty > 1e-6);
+            const activeItems = resolveItemsForCp(cp.selectiveBagIds, cp.selectiveItemIds);
+            const isSel = (cp.selectiveBagIds?.length ?? 0) > 0 || (cp.selectiveItemIds?.length ?? 0) > 0;
             return (
               <div key={cp.id} className="space-y-2">
                 <div className="rounded-xl border border-[var(--border-subtle)] p-3 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
-                    <span>#{cpIdx + 1} · {cp.name}</span>
+                    <div className="flex items-center gap-2">
+                      <span>#{cpIdx + 1} · {cp.name}</span>
+                      {isSel && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10px] font-semibold">
+                          Fresh-up / Selective ({cp.selectiveBagIds?.length ?? 0} bag{(cp.selectiveBagIds?.length ?? 0) === 1 ? '' : 's'})
+                        </span>
+                      )}
+                    </div>
                     <div className="flex items-center gap-1.5">
                       <span className="text-[var(--text-muted)] font-normal">
                         {verifs.filter((v) => v.status === 'verified').length}/{verifs.length} verified
@@ -1564,8 +2090,14 @@ function SecondaryModulePanel({
                       {!cp.completedAt && (
                         <>
                           <button
+                            onClick={() => setScopeEditingCpId(scopeEditingCpId === cp.id ? null : cp.id)}
+                            className="px-2 py-0.5 rounded border border-amber-500/40 text-amber-300 text-[11px] font-semibold"
+                          >
+                            {scopeEditingCpId === cp.id ? 'Done Scope' : 'Opened Bags'}
+                          </button>
+                          <button
                             onClick={() => {
-                              // Sync items packed from A + purchased up to this stop
+                              // Sync items matching full or selective scope
                               const existingByItem = new Map(verifs.map((v) => [v.journeyItemId, v]));
                               const nextVerifsForCp: VerificationRow[] = activeItems.map((it) => {
                                 const avail = computeInventory(it).availableActiveQty;
@@ -1661,6 +2193,79 @@ function SecondaryModulePanel({
                       </button>
                     </div>
                   </div>
+                  {scopeEditingCpId === cp.id && !cp.completedAt && (
+                    <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5 space-y-2">
+                      <div className="text-[11px] font-semibold text-amber-300">
+                        Selective Repack — select opened bags (leave all unchecked for Full Repack):
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {bags.map((b) => {
+                          const currentBags = cp.selectiveBagIds ?? [];
+                          const isSelected = currentBags.includes(b.id);
+                          return (
+                            <button
+                              key={b.id}
+                              onClick={() => {
+                                const nextBags = isSelected
+                                  ? currentBags.filter((id) => id !== b.id)
+                                  : [...currentBags, b.id];
+                                const nextMatched = resolveItemsForCp(nextBags, cp.selectiveItemIds);
+                                const existingByItem = new Map(verifs.map((v) => [v.journeyItemId, v]));
+                                const nextVerifsForCp: VerificationRow[] = nextMatched.map((it) => {
+                                  const avail = computeInventory(it).availableActiveQty;
+                                  const old = existingByItem.get(it.id);
+                                  return old
+                                    ? { ...old, expectedQtySnapshot: avail }
+                                    : { id: crypto.randomUUID(), checkpointId: cp.id, journeyItemId: it.id, itemNameSnapshot: it.name, expectedQtySnapshot: avail, status: 'pending' };
+                                });
+                                onSave({
+                                  ...snapshot,
+                                  checkpoints: snapshot.checkpoints.map((c) =>
+                                    c.id === cp.id ? { ...c, selectiveBagIds: nextBags } : c,
+                                  ),
+                                  checkpointVerifications: [
+                                    ...snapshot.checkpointVerifications.filter((v) => v.checkpointId !== cp.id),
+                                    ...nextVerifsForCp,
+                                  ],
+                                });
+                              }}
+                              className={`px-2 py-0.5 rounded border text-[11px] ${isSelected ? 'border-amber-400 bg-amber-400/20 text-amber-200 font-semibold' : 'border-[var(--border-subtle)] text-[var(--text-muted)]'}`}
+                            >
+                              {isSelected ? '✓ ' : ''}{b.name}
+                            </button>
+                          );
+                        })}
+                        {(cp.selectiveBagIds?.length ?? 0) > 0 && (
+                          <button
+                            onClick={() => {
+                              const nextMatched = resolveItemsForCp([], []);
+                              const existingByItem = new Map(verifs.map((v) => [v.journeyItemId, v]));
+                              const nextVerifsForCp: VerificationRow[] = nextMatched.map((it) => {
+                                const avail = computeInventory(it).availableActiveQty;
+                                const old = existingByItem.get(it.id);
+                                return old
+                                  ? { ...old, expectedQtySnapshot: avail }
+                                  : { id: crypto.randomUUID(), checkpointId: cp.id, journeyItemId: it.id, itemNameSnapshot: it.name, expectedQtySnapshot: avail, status: 'pending' };
+                              });
+                              onSave({
+                                ...snapshot,
+                                checkpoints: snapshot.checkpoints.map((c) =>
+                                  c.id === cp.id ? { ...c, selectiveBagIds: [], selectiveItemIds: [] } : c,
+                                ),
+                                checkpointVerifications: [
+                                  ...snapshot.checkpointVerifications.filter((v) => v.checkpointId !== cp.id),
+                                  ...nextVerifsForCp,
+                                ],
+                              });
+                            }}
+                            className="px-2 py-0.5 rounded border border-sky-500/40 text-sky-400 text-[11px]"
+                          >
+                            Switch to Full Repack
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
                   {verifs.map((v) => (
                     <div key={v.id} className="flex justify-between text-xs">
                       <span>{v.itemNameSnapshot} ({formatQty(v.expectedQtySnapshot)})</span>
@@ -1874,6 +2479,7 @@ function ItemLifecycleModal({
   item,
   events,
   bags,
+  compartments,
   onClose,
   onAction,
   onDelete,
@@ -1882,15 +2488,18 @@ function ItemLifecycleModal({
   item: JourneyItemRow;
   events: EventRow[];
   bags: BagRow[];
+  compartments: CompartmentRow[];
   onClose: () => void;
   onAction: (action: string, extra?: Record<string, unknown>) => Promise<void>;
   onDelete: () => Promise<void>;
-  onAllocateBag: (bagId: string, qty: number) => Promise<void>;
+  onAllocateBag: (bagId: string, compartmentId: string | null, qty: number) => Promise<void>;
 }) {
   const d = computeInventory(item);
   const [qty, setQty] = useState('1');
   const [person, setPerson] = useState('');
   const [bagId, setBagId] = useState(bags[0]?.id ?? '');
+  const [compartmentId, setCompartmentId] = useState('');
+  const bagComps = compartments.filter((c) => c.bagId === bagId);
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
@@ -1934,11 +2543,26 @@ function ItemLifecycleModal({
         </div>
 
         {bags.length > 0 && (
-          <div className="flex gap-2 items-center pt-2 border-t border-[var(--border-subtle)]">
-            <select value={bagId} onChange={(e) => setBagId(e.target.value)} className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs">
+          <div className="flex flex-wrap gap-2 items-center pt-2 border-t border-[var(--border-subtle)]">
+            <select
+              value={bagId}
+              onChange={(e) => {
+                setBagId(e.target.value);
+                setCompartmentId('');
+              }}
+              className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
+            >
               {bags.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
             </select>
-            <button onClick={() => bagId && onAllocateBag(bagId, Number(qty) || 1)} className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-semibold">Assign to Bag</button>
+            <select
+              value={compartmentId}
+              onChange={(e) => setCompartmentId(e.target.value)}
+              className="flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
+            >
+              <option value="">General (No Compartment)</option>
+              {bagComps.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+            <button onClick={() => bagId && onAllocateBag(bagId, compartmentId || null, Number(qty) || 1)} className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-semibold">Assign to Bag</button>
           </div>
         )}
 
@@ -2060,12 +2684,229 @@ function NewJourneyModal({ onClose, onCreated }: { onClose: () => void; onCreate
   );
 }
 
+function InlineBagSplitEditor({
+  bags,
+  compartments,
+  mode,
+  splits,
+  onModeChange,
+  onSplitsChange,
+}: {
+  bags: BagRow[];
+  compartments: CompartmentRow[];
+  mode: 'none' | 'single' | 'split';
+  splits: Array<{ bagId: string; compartmentId: string | null; quantity: number }>;
+  onModeChange: (m: 'none' | 'single' | 'split') => void;
+  onSplitsChange: (next: Array<{ bagId: string; compartmentId: string | null; quantity: number }>) => void;
+}) {
+  if (bags.length === 0) {
+    return (
+      <p className="text-[11px] text-[var(--text-muted)]">
+        Tip: Create bags in Luggage &amp; Compartments to assign or split items while adding them.
+      </p>
+    );
+  }
+  return (
+    <div className="space-y-2 pt-1 border-t border-[var(--border-subtle)]">
+      <label className="block text-xs font-semibold">Bag &amp; Compartment Assignment</label>
+      <select
+        value={mode}
+        onChange={(e) => {
+          const nextM = e.target.value as 'none' | 'single' | 'split';
+          onModeChange(nextM);
+          if (nextM !== 'none' && splits.length === 0) {
+            onSplitsChange([{ bagId: bags[0].id, compartmentId: null, quantity: 1 }]);
+          }
+        }}
+        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs"
+      >
+        <option value="none">Assign later</option>
+        <option value="single">Assign to one Bag &amp; Compartment</option>
+        <option value="split">Split across multiple Bags / Compartments</option>
+      </select>
+
+      {mode !== 'none' && (
+        <div className="space-y-2">
+          {(mode === 'single' ? splits.slice(0, 1) : splits).map((s, idx) => {
+            const comps = compartments.filter((c) => c.bagId === s.bagId);
+            return (
+              <div key={idx} className="grid grid-cols-12 gap-1.5 items-center">
+                <select
+                  value={s.bagId}
+                  onChange={(e) => {
+                    const next = [...splits];
+                    next[idx] = { ...next[idx], bagId: e.target.value, compartmentId: null };
+                    onSplitsChange(next);
+                  }}
+                  className="col-span-5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-xs"
+                >
+                  {bags.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+                </select>
+                <select
+                  value={s.compartmentId ?? ''}
+                  onChange={(e) => {
+                    const next = [...splits];
+                    next[idx] = { ...next[idx], compartmentId: e.target.value || null };
+                    onSplitsChange(next);
+                  }}
+                  className="col-span-4 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-xs"
+                >
+                  <option value="">General</option>
+                  {comps.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+                {mode === 'split' ? (
+                  <>
+                    <input
+                      type="number"
+                      step="any"
+                      value={s.quantity}
+                      onChange={(e) => {
+                        const next = [...splits];
+                        next[idx] = { ...next[idx], quantity: Number(e.target.value) || 1 };
+                        onSplitsChange(next);
+                      }}
+                      className="col-span-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-xs"
+                    />
+                    {splits.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => onSplitsChange(splits.filter((_, j) => j !== idx))}
+                        className="col-span-1 text-xs text-red-400"
+                      >
+                        ×
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <span className="col-span-3 text-[11px] text-[var(--text-muted)] text-center">Full qty</span>
+                )}
+              </div>
+            );
+          })}
+          {mode === 'split' && (
+            <button
+              type="button"
+              onClick={() => onSplitsChange([...splits, { bagId: bags[0].id, compartmentId: null, quantity: 1 }])}
+              className="text-[11px] text-sky-400 font-semibold hover:underline"
+            >
+              + Add Bag Split
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AddPackingItemModal({
+  bags,
+  compartments,
+  onClose,
+  onSave,
+}: {
+  bags: BagRow[];
+  compartments: CompartmentRow[];
+  onClose: () => void;
+  onSave: (payload: {
+    name: string;
+    quantity: number;
+    unit: string;
+    priority: string;
+    itemType: string;
+    returnRequirement: string;
+    splits: Array<{ bagId: string; compartmentId: string | null; quantity: number }>;
+  }) => Promise<void>;
+}) {
+  const [name, setName] = useState('');
+  const [quantity, setQuantity] = useState('1');
+  const [unit, setUnit] = useState('pieces');
+  const [priority, setPriority] = useState('normal');
+  const [itemType, setItemType] = useState('reusable');
+  const [returnRequirement, setReturnRequirement] = useState('must_return');
+  const [bagMode, setBagMode] = useState<'none' | 'single' | 'split'>('none');
+  const [splits, setSplits] = useState<Array<{ bagId: string; compartmentId: string | null; quantity: number }>>(
+    bags.length > 0 ? [{ bagId: bags[0].id, compartmentId: null, quantity: 1 }] : [],
+  );
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+      <div className="w-full max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 max-h-[90vh] overflow-y-auto">
+        <h3 className="font-bold text-lg">Add Packing Item</h3>
+        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Item name *" className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-sm" />
+        <div className="grid grid-cols-2 gap-2">
+          <input type="number" step="any" value={quantity} onChange={(e) => setQuantity(e.target.value)} placeholder="Qty" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs" />
+          <select value={unit} onChange={(e) => setUnit(e.target.value)} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs">
+            {UNITS.map((u) => <option key={u} value={u}>{u}</option>)}
+          </select>
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          <select value={priority} onChange={(e) => setPriority(e.target.value)} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs">
+            <option value="essential">Essential</option>
+            <option value="normal">Normal</option>
+            <option value="optional">Optional</option>
+          </select>
+          <select
+            value={itemType}
+            onChange={(e) => {
+              setItemType(e.target.value);
+              if (e.target.value !== 'reusable') setReturnRequirement('not_required');
+            }}
+            className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs"
+          >
+            <option value="reusable">Reusable</option>
+            <option value="consumable">Consumable</option>
+            <option value="disposable">Disposable</option>
+          </select>
+        </div>
+        <select value={returnRequirement} onChange={(e) => setReturnRequirement(e.target.value)} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs">
+          <option value="must_return">Must return home</option>
+          <option value="optional">Optional return</option>
+          <option value="not_required">Not required (consume/discard)</option>
+        </select>
+
+        <InlineBagSplitEditor
+          bags={bags}
+          compartments={compartments}
+          mode={bagMode}
+          splits={splits}
+          onModeChange={setBagMode}
+          onSplitsChange={setSplits}
+        />
+
+        <div className="flex justify-end gap-2 pt-2">
+          <button onClick={onClose} className="px-3 py-1.5 text-xs rounded-lg border border-[var(--border-subtle)]">Cancel</button>
+          <button
+            onClick={() => {
+              if (!name.trim()) return;
+              const q = Number(quantity) || 1;
+              const finalSplits =
+                bagMode === 'none'
+                  ? []
+                  : bagMode === 'single'
+                    ? [{ ...splits[0], quantity: q }]
+                    : splits;
+              onSave({ name: name.trim(), quantity: q, unit, priority, itemType, returnRequirement, splits: finalSplits });
+            }}
+            className="px-4 py-1.5 text-xs rounded-lg bg-sky-500 text-slate-950 font-semibold"
+          >
+            Add Item
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function AcquireItemModal({
   currency,
+  bags,
+  compartments,
   onClose,
   onSave,
 }: {
   currency: string;
+  bags: BagRow[];
+  compartments: CompartmentRow[];
   onClose: () => void;
   onSave: (payload: Record<string, unknown>) => Promise<void>;
 }) {
@@ -2076,10 +2917,14 @@ function AcquireItemModal({
   const [price, setPrice] = useState('');
   const [returnRequirement, setReturnRequirement] = useState('must_return');
   const [recordExpense, setRecordExpense] = useState(true);
+  const [bagMode, setBagMode] = useState<'none' | 'single' | 'split'>('none');
+  const [splits, setSplits] = useState<Array<{ bagId: string; compartmentId: string | null; quantity: number }>>(
+    bags.length > 0 ? [{ bagId: bags[0].id, compartmentId: null, quantity: 1 }] : [],
+  );
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
-      <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
+      <div className="w-full max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 max-h-[90vh] overflow-y-auto">
         <h3 className="font-bold text-lg">Acquired On-the-Go</h3>
         <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Item name *" className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-sm" />
         <select value={source} onChange={(e) => setSource(e.target.value)} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-sm">
@@ -2097,6 +2942,14 @@ function AcquireItemModal({
           <option value="optional">Optional return</option>
           <option value="not_required">Not required (consume/discard)</option>
         </select>
+        <InlineBagSplitEditor
+          bags={bags}
+          compartments={compartments}
+          mode={bagMode}
+          splits={splits}
+          onModeChange={setBagMode}
+          onSplitsChange={setSplits}
+        />
         <label className="flex items-center gap-2 text-xs">
           <input type="checkbox" checked={recordExpense} onChange={(e) => setRecordExpense(e.target.checked)} />
           Automatically add to trip expenses
@@ -2104,10 +2957,17 @@ function AcquireItemModal({
         <div className="flex justify-end gap-2 pt-2">
           <button onClick={onClose} className="px-3 py-1.5 text-xs rounded-lg border border-[var(--border-subtle)]">Cancel</button>
           <button
-            onClick={() =>
-              name.trim() &&
-              onSave({ name: name.trim(), source, quantity: Number(quantity) || 1, unit, purchasePrice: price ? Number(price) : null, currency, returnRequirement, recordExpense })
-            }
+            onClick={() => {
+              if (!name.trim()) return;
+              const q = Number(quantity) || 1;
+              const finalSplits =
+                bagMode === 'none'
+                  ? []
+                  : bagMode === 'single'
+                    ? [{ ...splits[0], quantity: q }]
+                    : splits;
+              onSave({ name: name.trim(), source, quantity: q, unit, purchasePrice: price ? Number(price) : null, currency, returnRequirement, recordExpense, splits: finalSplits });
+            }}
             className="px-4 py-1.5 text-xs rounded-lg bg-sky-500 text-slate-950 font-semibold"
           >
             Save Item

@@ -59,6 +59,57 @@ class BagWeightSummary {
       bag.maxWeightGrams != null && totalGrams > bag.maxWeightGrams!;
 }
 
+class SelectiveCheckpointScope {
+  const SelectiveCheckpointScope({
+    this.bagIds = const [],
+    this.itemIds = const [],
+    this.displayNotes,
+  });
+
+  final List<String> bagIds;
+  final List<String> itemIds;
+  final String? displayNotes;
+
+  bool get isSelective => bagIds.isNotEmpty || itemIds.isNotEmpty;
+
+  static const String _marker = '__SELECTIVE_SCOPE__:';
+
+  static SelectiveCheckpointScope parse(String? rawNotes) {
+    if (rawNotes == null || rawNotes.trim().isEmpty) {
+      return const SelectiveCheckpointScope();
+    }
+    final idx = rawNotes.indexOf(_marker);
+    if (idx < 0) {
+      return SelectiveCheckpointScope(displayNotes: rawNotes.trim());
+    }
+    final prefix = rawNotes.substring(0, idx).trim();
+    final jsonPart = rawNotes.substring(idx + _marker.length).trim();
+    try {
+      final map = jsonDecode(jsonPart) as Map<String, dynamic>;
+      return SelectiveCheckpointScope(
+        bagIds: (map['bags'] as List<dynamic>? ?? const []).map((e) => e.toString()).toList(),
+        itemIds: (map['items'] as List<dynamic>? ?? const []).map((e) => e.toString()).toList(),
+        displayNotes: prefix.isEmpty ? null : prefix,
+      );
+    } catch (_) {
+      return SelectiveCheckpointScope(displayNotes: rawNotes.trim());
+    }
+  }
+
+  static String? serialize({
+    String? displayNotes,
+    List<String> bagIds = const [],
+    List<String> itemIds = const [],
+  }) {
+    final cleanNotes = displayNotes?.trim() ?? '';
+    if (bagIds.isEmpty && itemIds.isEmpty) {
+      return cleanNotes.isEmpty ? null : cleanNotes;
+    }
+    final encoded = jsonEncode({'bags': bagIds, 'items': itemIds});
+    return cleanNotes.isEmpty ? '$_marker$encoded' : '$cleanNotes\n$_marker$encoded';
+  }
+}
+
 class JourneyReportSummary {
   const JourneyReportSummary({
     required this.plannedEntries,
@@ -755,6 +806,7 @@ class TravelRepository {
     String? ownerName,
     String? bagId,
     String? compartmentId,
+    List<({String bagId, String? compartmentId, double quantity})>? bagSplits,
     double? unitWeightGrams,
     String? description,
     String? notes,
@@ -792,14 +844,21 @@ class TravelRepository {
             ),
           );
 
-      if (bagId != null) {
+      final splitsToInsert = (bagSplits != null && bagSplits.isNotEmpty)
+          ? bagSplits
+          : (bagId != null
+              ? [(bagId: bagId, compartmentId: compartmentId, quantity: math.max(0.001, quantity))]
+              : const <({String bagId, String? compartmentId, double quantity})>[]);
+
+      for (final split in splitsToInsert) {
+        if (split.quantity <= 0) continue;
         await db.into(db.itemAllocations).insert(
               ItemAllocationsCompanion.insert(
                 id: _uuid.v4(),
                 journeyItemId: id,
-                bagId: bagId,
-                compartmentId: Value(compartmentId),
-                quantity: Value(math.max(0.001, quantity)),
+                bagId: split.bagId,
+                compartmentId: Value(split.compartmentId),
+                quantity: Value(math.max(0.001, split.quantity)),
                 createdAt: now,
                 updatedAt: now,
               ),
@@ -844,6 +903,7 @@ class TravelRepository {
     String? photoPath,
     String? bagId,
     String? compartmentId,
+    List<({String bagId, String? compartmentId, double quantity})>? bagSplits,
     double? unitWeightGrams,
     String? notes,
     bool recordExpense = false,
@@ -886,14 +946,21 @@ class TravelRepository {
             ),
           );
 
-      if (bagId != null) {
+      final splitsToInsert = (bagSplits != null && bagSplits.isNotEmpty)
+          ? bagSplits
+          : (bagId != null
+              ? [(bagId: bagId, compartmentId: compartmentId, quantity: safeQty)]
+              : const <({String bagId, String? compartmentId, double quantity})>[]);
+
+      for (final split in splitsToInsert) {
+        if (split.quantity <= 0) continue;
         await db.into(db.itemAllocations).insert(
               ItemAllocationsCompanion.insert(
                 id: _uuid.v4(),
                 journeyItemId: id,
-                bagId: bagId,
-                compartmentId: Value(compartmentId),
-                quantity: Value(safeQty),
+                bagId: split.bagId,
+                compartmentId: Value(split.compartmentId),
+                quantity: Value(math.max(0.001, split.quantity)),
                 createdAt: now,
                 updatedAt: now,
               ),
@@ -1638,16 +1705,140 @@ class TravelRepository {
   }
 
   Future<void> addCompartment({required String bagId, required String name}) async {
+    final clean = name.trim();
+    if (clean.isEmpty) return;
     final now = DateTime.now().toUtc();
     await db.into(db.compartments).insert(
           CompartmentsCompanion.insert(
             id: _uuid.v4(),
             bagId: bagId,
-            name: name.trim(),
+            name: clean,
             createdAt: now,
             updatedAt: now,
           ),
         );
+  }
+
+  Future<void> updateBag({
+    required String bagId,
+    required String name,
+    String? bagType,
+    double? emptyWeightGrams,
+    double? maxWeightGrams,
+    bool? isCabin,
+  }) async {
+    final clean = name.trim();
+    if (clean.isEmpty) return;
+    final now = DateTime.now().toUtc();
+    await (db.update(db.bags)..where((t) => t.id.equals(bagId))).write(
+      BagsCompanion(
+        name: Value(clean),
+        bagType: bagType != null ? Value(bagType) : const Value.absent(),
+        emptyWeightGrams: Value(emptyWeightGrams),
+        maxWeightGrams: Value(maxWeightGrams),
+        isCabin: isCabin != null ? Value(isCabin) : const Value.absent(),
+        updatedAt: Value(now),
+      ),
+    );
+  }
+
+  Future<void> deleteBag(String bagId) async {
+    final now = DateTime.now().toUtc();
+    await db.transaction(() async {
+      await (db.update(db.itemAllocations)
+            ..where((t) => t.bagId.equals(bagId) & t.deletedAt.isNull()))
+          .write(ItemAllocationsCompanion(deletedAt: Value(now), updatedAt: Value(now)));
+      await (db.update(db.compartments)
+            ..where((t) => t.bagId.equals(bagId) & t.deletedAt.isNull()))
+          .write(CompartmentsCompanion(deletedAt: Value(now), updatedAt: Value(now)));
+      await (db.update(db.bags)..where((t) => t.id.equals(bagId))).write(
+        BagsCompanion(deletedAt: Value(now), updatedAt: Value(now)),
+      );
+    });
+  }
+
+  Future<void> updateCompartment({required String compartmentId, required String name}) async {
+    final clean = name.trim();
+    if (clean.isEmpty) return;
+    final now = DateTime.now().toUtc();
+    await (db.update(db.compartments)..where((t) => t.id.equals(compartmentId))).write(
+      CompartmentsCompanion(name: Value(clean), updatedAt: Value(now)),
+    );
+  }
+
+  Future<void> deleteCompartment(String compartmentId) async {
+    final now = DateTime.now().toUtc();
+    await db.transaction(() async {
+      await (db.update(db.itemAllocations)
+            ..where((t) => t.compartmentId.equals(compartmentId) & t.deletedAt.isNull()))
+          .write(ItemAllocationsCompanion(compartmentId: const Value(null), updatedAt: Value(now)));
+      await (db.update(db.compartments)..where((t) => t.id.equals(compartmentId))).write(
+        CompartmentsCompanion(deletedAt: Value(now), updatedAt: Value(now)),
+      );
+    });
+  }
+
+  Future<void> assignItemToBag({
+    required String journeyItemId,
+    required String bagId,
+    String? compartmentId,
+    required double quantity,
+  }) async {
+    final safeQty = math.max(0.001, quantity);
+    final now = DateTime.now().toUtc();
+    await db.transaction(() async {
+      final existing = await (db.select(db.itemAllocations)
+            ..where((t) =>
+                t.journeyItemId.equals(journeyItemId) &
+                t.bagId.equals(bagId) &
+                (compartmentId == null
+                    ? t.compartmentId.isNull()
+                    : t.compartmentId.equals(compartmentId)) &
+                t.deletedAt.isNull()))
+          .getSingleOrNull();
+      if (existing != null) {
+        await (db.update(db.itemAllocations)..where((t) => t.id.equals(existing.id))).write(
+          ItemAllocationsCompanion(quantity: Value(safeQty), updatedAt: Value(now)),
+        );
+      } else {
+        await db.into(db.itemAllocations).insert(
+              ItemAllocationsCompanion.insert(
+                id: _uuid.v4(),
+                journeyItemId: journeyItemId,
+                bagId: bagId,
+                compartmentId: Value(compartmentId),
+                quantity: Value(safeQty),
+                createdAt: now,
+                updatedAt: now,
+              ),
+            );
+      }
+    });
+  }
+
+  Future<void> updateAllocation({
+    required String allocationId,
+    required String bagId,
+    String? compartmentId,
+    required double quantity,
+  }) async {
+    final safeQty = math.max(0.001, quantity);
+    final now = DateTime.now().toUtc();
+    await (db.update(db.itemAllocations)..where((t) => t.id.equals(allocationId))).write(
+      ItemAllocationsCompanion(
+        bagId: Value(bagId),
+        compartmentId: Value(compartmentId),
+        quantity: Value(safeQty),
+        updatedAt: Value(now),
+      ),
+    );
+  }
+
+  Future<void> deleteAllocation(String allocationId) async {
+    final now = DateTime.now().toUtc();
+    await (db.update(db.itemAllocations)..where((t) => t.id.equals(allocationId))).write(
+      ItemAllocationsCompanion(deletedAt: Value(now), updatedAt: Value(now)),
+    );
   }
 
   Future<void> updateBagStatus(String bagId, String status) async {
@@ -1766,8 +1957,33 @@ class TravelRepository {
         .watch();
   }
 
+  /// Resolves active items matching either full repack or selective (fresh-up opened bags / selected items).
+  Future<List<JourneyItem>> _resolveCheckpointItems({
+    required String journeyId,
+    required SelectiveCheckpointScope scope,
+  }) async {
+    final items = await (db.select(db.journeyItems)
+          ..where((t) => t.journeyId.equals(journeyId) & t.deletedAt.isNull()))
+        .get();
+    final active = items.where((i) => i.quantities.availableActiveQty > 1e-6).toList();
+    if (!scope.isSelective) return active;
+
+    final bagSet = scope.bagIds.toSet();
+    final itemSet = scope.itemIds.toSet();
+    final bagMatchedIds = <String>{};
+    if (bagSet.isNotEmpty) {
+      final allocs = await (db.select(db.itemAllocations)
+            ..where((t) => t.bagId.isIn(bagSet.toList()) & t.deletedAt.isNull()))
+          .get();
+      for (final a in allocs) {
+        bagMatchedIds.add(a.journeyItemId);
+      }
+    }
+    return active.where((i) => itemSet.contains(i.id) || bagMatchedIds.contains(i.id)).toList();
+  }
+
   /// Creates a checkpoint (at the end or inserted at [insertAtIndex] between existing stops)
-  /// and snapshots current active inventory into independent CheckpointVerifications.
+  /// and snapshots matching active inventory (all items or selective bags/items for fresh-ups).
   Future<String> createCheckpoint({
     required String journeyId,
     required String name,
@@ -1775,9 +1991,21 @@ class TravelRepository {
     String? notes,
     DateTime? scheduledAt,
     int? insertAtIndex,
+    List<String> selectiveBagIds = const [],
+    List<String> selectiveItemIds = const [],
   }) async {
     final now = DateTime.now().toUtc();
     final id = _uuid.v4();
+    final serializedNotes = SelectiveCheckpointScope.serialize(
+      displayNotes: notes,
+      bagIds: selectiveBagIds,
+      itemIds: selectiveItemIds,
+    );
+    final scope = SelectiveCheckpointScope(
+      bagIds: selectiveBagIds,
+      itemIds: selectiveItemIds,
+      displayNotes: notes?.trim(),
+    );
 
     await db.transaction(() async {
       final existing = await (db.select(db.checkpoints)
@@ -1801,14 +2029,7 @@ class TravelRepository {
         }
       }
 
-      final items = await (db.select(db.journeyItems)
-            ..where((t) => t.journeyId.equals(journeyId) & t.deletedAt.isNull()))
-          .get();
-
-      final activeItems = items.where((item) {
-        final q = item.quantities;
-        return q.availableActiveQty > 1e-6 || q.lostQty > 1e-6;
-      }).toList();
+      final activeItems = await _resolveCheckpointItems(journeyId: journeyId, scope: scope);
 
       await db.into(db.checkpoints).insert(
             CheckpointsCompanion.insert(
@@ -1816,7 +2037,7 @@ class TravelRepository {
               journeyId: journeyId,
               name: name.trim(),
               location: Value(location?.trim()),
-              notes: Value(notes?.trim()),
+              notes: Value(serializedNotes),
               scheduledAt: Value(scheduledAt?.toUtc()),
               totalExpectedItemsSnapshot: Value(activeItems.length),
               verifiedItemsSnapshot: const Value(0),
@@ -1846,6 +2067,25 @@ class TravelRepository {
     });
 
     return id;
+  }
+
+  Future<void> updateCheckpointSelectiveScope({
+    required String checkpointId,
+    List<String> selectiveBagIds = const [],
+    List<String> selectiveItemIds = const [],
+  }) async {
+    final cp = await (db.select(db.checkpoints)..where((t) => t.id.equals(checkpointId))).getSingleOrNull();
+    if (cp == null || cp.completedAt != null) return;
+    final parsed = SelectiveCheckpointScope.parse(cp.notes);
+    final nextNotes = SelectiveCheckpointScope.serialize(
+      displayNotes: parsed.displayNotes,
+      bagIds: selectiveBagIds,
+      itemIds: selectiveItemIds,
+    );
+    await (db.update(db.checkpoints)..where((t) => t.id.equals(checkpointId))).write(
+      CheckpointsCompanion(notes: Value(nextNotes), updatedAt: Value(DateTime.now().toUtc())),
+    );
+    await syncPendingCheckpointItems(checkpointId);
   }
 
   Future<void> deleteCheckpoint(String checkpointId) async {
@@ -1916,15 +2156,9 @@ class TravelRepository {
         .get();
     final verifByItem = {for (final v in existingVerifs) v.journeyItemId: v};
 
-    final items = await (db.select(db.journeyItems)
-          ..where((t) => t.journeyId.equals(cp.journeyId) & t.deletedAt.isNull()))
-        .get();
-    final activeById = <String, JourneyItem>{};
-    for (final item in items) {
-      if (item.quantities.availableActiveQty > 1e-6) {
-        activeById[item.id] = item;
-      }
-    }
+    final scope = SelectiveCheckpointScope.parse(cp.notes);
+    final items = await _resolveCheckpointItems(journeyId: cp.journeyId, scope: scope);
+    final activeById = <String, JourneyItem>{for (final item in items) item.id: item};
 
     await db.transaction(() async {
       // Add newly packed / newly purchased items

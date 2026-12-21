@@ -7,6 +7,7 @@ import '../../app/theme.dart';
 import '../../core/constants/app_constants.dart';
 import '../../core/domain/inventory_math.dart';
 import '../../data/local/database.dart';
+import '../../data/repositories/travel_repository.dart';
 
 class CheckpointsScreen extends ConsumerWidget {
   const CheckpointsScreen({super.key, required this.journeyId});
@@ -60,6 +61,7 @@ class CheckpointsScreen extends ConsumerWidget {
               final missing = cp.missingItemsSnapshot ?? 0;
               final isCompleted = cp.completedAt != null;
               final pct = total == 0 ? 0 : ((verified / total) * 100).round();
+              final scope = SelectiveCheckpointScope.parse(cp.notes);
 
               return Column(
                 children: [
@@ -68,19 +70,43 @@ class CheckpointsScreen extends ConsumerWidget {
                       contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
                       leading: CircleAvatar(
                         radius: 18,
-                        backgroundColor: (isCompleted ? AppColors.emerald : AppColors.cyan).withValues(alpha: 0.16),
+                        backgroundColor: (isCompleted ? AppColors.emerald : (scope.isSelective ? AppColors.amber : AppColors.cyan)).withValues(alpha: 0.16),
                         child: isCompleted
                             ? const Icon(Icons.verified_rounded, color: AppColors.emerald, size: 18)
                             : Text(
                                 '${idx + 1}',
-                                style: AppTheme.tabularNumberStyle.copyWith(color: AppColors.cyan, fontSize: 13),
+                                style: AppTheme.tabularNumberStyle.copyWith(
+                                  color: scope.isSelective ? AppColors.amber : AppColors.cyan,
+                                  fontSize: 13,
+                                ),
                               ),
                       ),
-                      title: Text(cp.name, style: const TextStyle(fontWeight: FontWeight.w700)),
+                      title: Row(
+                        children: [
+                          Expanded(child: Text(cp.name, style: const TextStyle(fontWeight: FontWeight.w700))),
+                          if (scope.isSelective)
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: AppColors.amber.withValues(alpha: 0.16),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                'Fresh-up / Selective',
+                                style: const TextStyle(fontSize: 10, color: AppColors.amber, fontWeight: FontWeight.w700),
+                              ),
+                            ),
+                        ],
+                      ),
                       subtitle: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           if (cp.location != null && cp.location!.isNotEmpty) Text(cp.location!),
+                          if (scope.isSelective)
+                            Text(
+                              'Selective: ${scope.bagIds.length} bag(s)${scope.itemIds.isNotEmpty ? ' + ${scope.itemIds.length} item(s)' : ''}',
+                              style: const TextStyle(fontSize: 11, color: AppColors.amber),
+                            ),
                           Text(
                             '$verified/$total verified ($pct%)${missing > 0 ? ' · $missing missing' : ''}${isCompleted ? ' · Completed ${DateFormat('d MMM HH:mm').format(cp.completedAt!.toLocal())}' : ' · Tap to repack'}',
                             style: TextStyle(
@@ -172,14 +198,22 @@ class CheckpointsScreen extends ConsumerWidget {
 
   Future<void> _createCheckpointDialog(
     BuildContext context,
-    dynamic repo,
+    TravelRepository repo,
     List<Checkpoint> existing, {
     int? insertAtIndex,
   }) async {
+    final bags = await repo.watchBags(journeyId).first;
+    final items = await repo.watchJourneyItems(journeyId).first;
+    final activeItems = items.where((i) => i.quantities.availableActiveQty > 1e-6).toList();
+    if (!context.mounted) return;
+
     final nameCtrl = TextEditingController();
     final locCtrl = TextEditingController();
     var preset = AppConstants.checkpointPresets[2]; // Before checking out of hotel
     var targetIdx = insertAtIndex ?? existing.length;
+    var isSelective = false;
+    final selectedBagIds = <String>{};
+    final selectedItemIds = <String>{};
 
     final ok = await showDialog<bool>(
       context: context,
@@ -189,6 +223,7 @@ class CheckpointsScreen extends ConsumerWidget {
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 DropdownButtonFormField<String>(
                   initialValue: preset,
@@ -209,9 +244,9 @@ class CheckpointsScreen extends ConsumerWidget {
                 const SizedBox(height: 10),
                 TextField(
                   controller: nameCtrl,
-                  decoration: InputDecoration(
+                  decoration: const InputDecoration(
                     labelText: 'Checkpoint name',
-                    hintText: 'e.g., Repack: Extra stop C2',
+                    hintText: 'e.g., Fresh-up Stop / Hotel C2',
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -236,6 +271,65 @@ class CheckpointsScreen extends ConsumerWidget {
                     onChanged: (v) => setS(() => targetIdx = v ?? existing.length),
                   ),
                 ],
+                const SizedBox(height: 12),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Selective Repack (Fresh-up Stop)', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                  subtitle: const Text(
+                    'Only verify opened small bags / chosen items instead of full luggage',
+                    style: TextStyle(fontSize: 11),
+                  ),
+                  value: isSelective,
+                  onChanged: (v) => setS(() => isSelective = v),
+                ),
+                if (isSelective) ...[
+                  if (bags.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    const Text('Opened bags at this stop:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: bags.map((b) {
+                        final sel = selectedBagIds.contains(b.id);
+                        return FilterChip(
+                          label: Text(b.name, style: const TextStyle(fontSize: 11)),
+                          selected: sel,
+                          onSelected: (v) => setS(() {
+                            if (v) {
+                              selectedBagIds.add(b.id);
+                            } else {
+                              selectedBagIds.remove(b.id);
+                            }
+                          }),
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                  if (activeItems.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    const Text('Specific extra items taken out (optional):', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: activeItems.map((it) {
+                        final sel = selectedItemIds.contains(it.id);
+                        return FilterChip(
+                          label: Text(it.name, style: const TextStyle(fontSize: 11)),
+                          selected: sel,
+                          onSelected: (v) => setS(() {
+                            if (v) {
+                              selectedItemIds.add(it.id);
+                            } else {
+                              selectedItemIds.remove(it.id);
+                            }
+                          }),
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                ],
               ],
             ),
           ),
@@ -250,9 +344,11 @@ class CheckpointsScreen extends ConsumerWidget {
     if (ok == true) {
       await repo.createCheckpoint(
         journeyId: journeyId,
-        name: nameCtrl.text.trim().isEmpty ? preset : nameCtrl.text.trim(),
+        name: nameCtrl.text.trim().isEmpty ? (isSelective ? 'Fresh-up Selective Repack' : preset) : nameCtrl.text.trim(),
         location: locCtrl.text,
         insertAtIndex: targetIdx,
+        selectiveBagIds: isSelective ? selectedBagIds.toList() : const [],
+        selectiveItemIds: isSelective ? selectedItemIds.toList() : const [],
       );
     }
   }
@@ -286,12 +382,18 @@ class _CheckpointVerifyScreenState extends ConsumerState<CheckpointVerifyScreen>
       appBar: AppBar(
         title: Text(widget.checkpoint.name),
         actions: [
-          if (widget.checkpoint.completedAt == null)
+          if (widget.checkpoint.completedAt == null) ...[
+            IconButton(
+              tooltip: 'Selective Repack / Opened Bags',
+              icon: const Icon(Icons.filter_alt_outlined),
+              onPressed: () => _configureSelectiveScope(context, repo),
+            ),
             IconButton(
               tooltip: 'Refresh with latest items',
               icon: const Icon(Icons.sync_rounded),
               onPressed: () => repo.syncPendingCheckpointItems(widget.checkpoint.id),
             ),
+          ],
         ],
       ),
       body: StreamBuilder<List<CheckpointVerification>>(
@@ -367,13 +469,26 @@ class _CheckpointVerifyScreenState extends ConsumerState<CheckpointVerifyScreen>
               ),
               Expanded(
                 child: verifs.isEmpty
-                    ? const Center(
+                    ? Center(
                         child: Padding(
-                          padding: EdgeInsets.all(24),
-                          child: Text(
-                            'No active items yet. Pack items from home or record purchases on the go, and they will appear here automatically.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(color: AppColors.slate),
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Text(
+                                'No items in this checkpoint yet. Pack items, or adjust Selective Repack bags/items if this is a fresh-up stop.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(color: AppColors.slate),
+                              ),
+                              if (widget.checkpoint.completedAt == null) ...[
+                                const SizedBox(height: 12),
+                                OutlinedButton.icon(
+                                  onPressed: () => _configureSelectiveScope(context, repo),
+                                  icon: const Icon(Icons.filter_alt_outlined, size: 18),
+                                  label: const Text('Select Opened Bags / Items'),
+                                ),
+                              ],
+                            ],
                           ),
                         ),
                       )
@@ -411,5 +526,101 @@ class _CheckpointVerifyScreenState extends ConsumerState<CheckpointVerifyScreen>
         },
       ),
     );
+  }
+
+  Future<void> _configureSelectiveScope(BuildContext context, TravelRepository repo) async {
+    final bags = await repo.watchBags(widget.checkpoint.journeyId).first;
+    final items = await repo.watchJourneyItems(widget.checkpoint.journeyId).first;
+    final activeItems = items.where((i) => i.quantities.availableActiveQty > 1e-6).toList();
+    final cps = await repo.watchCheckpoints(widget.checkpoint.journeyId).first;
+    final latestCp = cps.where((c) => c.id == widget.checkpoint.id).firstOrNull ?? widget.checkpoint;
+    final parsed = SelectiveCheckpointScope.parse(latestCp.notes);
+    if (!context.mounted) return;
+
+    var isSelective = parsed.isSelective;
+    final selectedBagIds = parsed.bagIds.toSet();
+    final selectedItemIds = parsed.itemIds.toSet();
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => StatefulBuilder(
+        builder: (ctx, setS) => AlertDialog(
+          title: const Text('Repack Scope (Full vs Selective)'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Selective Repack (Fresh-up)', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+                  subtitle: const Text('Verify only selected opened bags / specific items', style: TextStyle(fontSize: 11)),
+                  value: isSelective,
+                  onChanged: (v) => setS(() => isSelective = v),
+                ),
+                if (isSelective) ...[
+                  if (bags.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    const Text('Opened bags:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: bags.map((b) {
+                        return FilterChip(
+                          label: Text(b.name, style: const TextStyle(fontSize: 11)),
+                          selected: selectedBagIds.contains(b.id),
+                          onSelected: (v) => setS(() {
+                            if (v) {
+                              selectedBagIds.add(b.id);
+                            } else {
+                              selectedBagIds.remove(b.id);
+                            }
+                          }),
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                  if (activeItems.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    const Text('Specific items:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: activeItems.map((it) {
+                        return FilterChip(
+                          label: Text(it.name, style: const TextStyle(fontSize: 11)),
+                          selected: selectedItemIds.contains(it.id),
+                          onSelected: (v) => setS(() {
+                            if (v) {
+                              selectedItemIds.add(it.id);
+                            } else {
+                              selectedItemIds.remove(it.id);
+                            }
+                          }),
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Apply Scope')),
+          ],
+        ),
+      ),
+    );
+
+    if (ok == true) {
+      await repo.updateCheckpointSelectiveScope(
+        checkpointId: widget.checkpoint.id,
+        selectiveBagIds: isSelective ? selectedBagIds.toList() : const [],
+        selectiveItemIds: isSelective ? selectedItemIds.toList() : const [],
+      );
+    }
   }
 }

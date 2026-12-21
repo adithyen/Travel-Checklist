@@ -227,6 +227,7 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
 
   // Modals
   const [showNewTrip, setShowNewTrip] = useState(false);
+  const [editingJourney, setEditingJourney] = useState<JourneyRow | null>(null);
   const [showAddItemModal, setShowAddItemModal] = useState(false);
   const [showAcquireModal, setShowAcquireModal] = useState(false);
   const [showBulkModal, setShowBulkModal] = useState(false);
@@ -677,7 +678,7 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
               <img src="/repack-logo.png" alt="Repack logo" className="h-14 w-14 object-contain" />
               <div>
                 <h1 className="text-xl font-bold tracking-tight">Repack</h1>
-                <p className="text-xs text-[var(--text-muted)]">v1.0.3 · Zero-Knowledge Travel Checklists</p>
+                <p className="text-xs text-[var(--text-muted)]">v1.0.4 · Zero-Knowledge Travel Checklists</p>
               </div>
             </div>
             <button
@@ -977,11 +978,20 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
                       </select>
                     </div>
                     <p className="text-xs text-[var(--text-muted)] mt-1">
-                      Encrypted locally · Currency: {selectedJourney.currency}
+                      {new Date(selectedJourney.startAt).toLocaleDateString()}
+                      {selectedJourney.expectedReturnAt ? ` – ${new Date(selectedJourney.expectedReturnAt).toLocaleDateString()}` : ''}
+                      {' · '}Currency: {selectedJourney.currency}
+                      {selectedJourney.budgetAmount ? ` · Budget: ${selectedJourney.budgetAmount}` : ''}
                     </p>
                   </div>
 
                   <div className="flex flex-wrap gap-2">
+                    <button
+                      onClick={() => setEditingJourney(selectedJourney)}
+                      className="rounded-xl border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-semibold hover:border-sky-500"
+                    >
+                      Edit Trip &amp; Dates
+                    </button>
                     <select
                       defaultValue=""
                       onChange={(e) => {
@@ -1360,17 +1370,31 @@ export default function TravelWebApp({ initialUser }: { initialUser: AuthUser | 
         />
       )}
 
-      {showNewTrip && (
+      {(showNewTrip || editingJourney) && (
         <NewJourneyModal
-          onClose={() => setShowNewTrip(false)}
-          onCreated={async (newJ, initialCheckpoints) => {
+          existing={editingJourney ?? undefined}
+          onClose={() => {
             setShowNewTrip(false);
-            await persistEncryptedSnapshot({
-              ...snapshot,
-              journeys: [newJ, ...snapshot.journeys],
-              checkpoints: [...snapshot.checkpoints, ...initialCheckpoints],
-            });
-            setSelectedJourneyId(newJ.id);
+            setEditingJourney(null);
+          }}
+          onCreated={async (savedJ, initialCheckpoints) => {
+            const wasEditing = Boolean(editingJourney);
+            setShowNewTrip(false);
+            setEditingJourney(null);
+            if (wasEditing) {
+              await persistEncryptedSnapshot({
+                ...snapshot,
+                journeys: snapshot.journeys.map((j) => (j.id === savedJ.id ? savedJ : j)),
+              });
+              showToast('Updated journey details');
+            } else {
+              await persistEncryptedSnapshot({
+                ...snapshot,
+                journeys: [savedJ, ...snapshot.journeys],
+                checkpoints: [...snapshot.checkpoints, ...initialCheckpoints],
+              });
+              setSelectedJourneyId(savedJ.id);
+            }
           }}
         />
       )}
@@ -2650,13 +2674,27 @@ function ItemLifecycleModal({
   );
 }
 
-function NewJourneyModal({ onClose, onCreated }: { onClose: () => void; onCreated: (j: JourneyRow, initialCheckpoints: CheckpointRow[]) => Promise<void> }) {
-  const [name, setName] = useState('');
-  const [tripType, setTripType] = useState('iv_tour');
+function NewJourneyModal({
+  existing,
+  onClose,
+  onCreated,
+}: {
+  existing?: JourneyRow;
+  onClose: () => void;
+  onCreated: (j: JourneyRow, initialCheckpoints: CheckpointRow[]) => Promise<void>;
+}) {
+  const [name, setName] = useState(existing?.name ?? '');
+  const [tripType, setTripType] = useState(existing?.tripType ?? 'iv_tour');
+  const [customTripType, setCustomTripType] = useState(existing?.customTripType ?? '');
+  const [status, setStatus] = useState(existing?.status ?? 'upcoming');
   const [destinations, setDestinations] = useState('');
   const [autoCheckpoints, setAutoCheckpoints] = useState(true);
-  const [startAt, setStartAt] = useState(new Date().toISOString().slice(0, 10));
-  const [returnAt, setReturnAt] = useState('');
+  const [startAt, setStartAt] = useState((existing?.startAt ?? new Date().toISOString()).slice(0, 10));
+  const [returnAt, setReturnAt] = useState(existing?.expectedReturnAt ? existing.expectedReturnAt.slice(0, 10) : '');
+  const [currency, setCurrency] = useState(existing?.currency ?? 'INR');
+  const [budget, setBudget] = useState(existing?.budgetAmount != null ? String(existing.budgetAmount) : '');
+  const [expenseTrackingEnabled, setExpenseTrackingEnabled] = useState(existing?.expenseTrackingEnabled ?? true);
+  const [notes, setNotes] = useState(existing?.notes ?? '');
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
@@ -2665,79 +2703,108 @@ function NewJourneyModal({ onClose, onCreated }: { onClose: () => void; onCreate
           e.preventDefault();
           if (!name.trim()) return;
           const now = new Date().toISOString();
-          const journeyId = crypto.randomUUID();
+          const journeyId = existing?.id ?? crypto.randomUUID();
           const stops = destinations
             .split(',')
             .map((s) => s.trim())
             .filter(Boolean);
-          const initialCheckpoints: CheckpointRow[] = autoCheckpoints
-            ? [
-                {
-                  id: crypto.randomUUID(),
-                  journeyId,
-                  name: 'Before leaving home',
-                  totalExpectedItemsSnapshot: 0,
-                  verifiedItemsSnapshot: 0,
-                  missingItemsSnapshot: 0,
-                },
-                ...stops.map((stop) => ({
-                  id: crypto.randomUUID(),
-                  journeyId,
-                  name: `Repack: Leaving ${stop}`,
-                  totalExpectedItemsSnapshot: 0,
-                  verifiedItemsSnapshot: 0,
-                  missingItemsSnapshot: 0,
-                })),
-                {
-                  id: crypto.randomUUID(),
-                  journeyId,
-                  name: 'After arriving home',
-                  totalExpectedItemsSnapshot: 0,
-                  verifiedItemsSnapshot: 0,
-                  missingItemsSnapshot: 0,
-                },
-              ]
-            : [];
+          const initialCheckpoints: CheckpointRow[] =
+            !existing && autoCheckpoints
+              ? [
+                  {
+                    id: crypto.randomUUID(),
+                    journeyId,
+                    name: 'Before leaving home',
+                    totalExpectedItemsSnapshot: 0,
+                    verifiedItemsSnapshot: 0,
+                    missingItemsSnapshot: 0,
+                  },
+                  ...stops.map((stop) => ({
+                    id: crypto.randomUUID(),
+                    journeyId,
+                    name: `Repack: Leaving ${stop}`,
+                    totalExpectedItemsSnapshot: 0,
+                    verifiedItemsSnapshot: 0,
+                    missingItemsSnapshot: 0,
+                  })),
+                  {
+                    id: crypto.randomUUID(),
+                    journeyId,
+                    name: 'After arriving home',
+                    totalExpectedItemsSnapshot: 0,
+                    verifiedItemsSnapshot: 0,
+                    missingItemsSnapshot: 0,
+                  },
+                ]
+              : [];
           onCreated(
             {
               id: journeyId,
               name: name.trim(),
               tripType,
-              status: 'upcoming',
+              customTripType: tripType === 'custom' ? customTripType.trim() || null : null,
+              status,
               startAt: new Date(startAt).toISOString(),
               expectedReturnAt: returnAt ? new Date(returnAt).toISOString() : null,
-              currency: 'INR',
-              expenseTrackingEnabled: true,
-              createdAt: now,
+              currency: currency.trim() || 'INR',
+              budgetAmount: budget.trim() ? Number(budget) : null,
+              expenseTrackingEnabled,
+              notes: notes.trim() || null,
+              createdAt: existing?.createdAt ?? now,
               updatedAt: now,
             },
             initialCheckpoints,
           );
         }}
-        className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3"
+        className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 max-h-[90vh] overflow-y-auto"
       >
-        <h3 className="font-bold text-lg">Create New Journey</h3>
+        <h3 className="font-bold text-lg">{existing ? 'Edit Trip Dates & Details' : 'Create New Journey'}</h3>
         <input required value={name} onChange={(e) => setName(e.target.value)} placeholder="Trip name (e.g., North India IV)" className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-sm" />
         <select value={tripType} onChange={(e) => setTripType(e.target.value)} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-sm">
           {TRIP_TYPES.map((t) => <option key={t.key} value={t.key}>{t.label}</option>)}
         </select>
-        <input
-          value={destinations}
-          onChange={(e) => setDestinations(e.target.value)}
-          placeholder="Hotels / stops (comma-separated, e.g. Hotel B, Resort C, Camp D)"
-          className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs"
-        />
-        <label className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
-          <input type="checkbox" checked={autoCheckpoints} onChange={(e) => setAutoCheckpoints(e.target.checked)} />
-          Auto-create repack checkpoints for home &amp; each hotel/stop
-        </label>
+        {tripType === 'custom' && (
+          <input value={customTripType} onChange={(e) => setCustomTripType(e.target.value)} placeholder="Custom travel type" className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs" />
+        )}
+        {!existing && (
+          <>
+            <input
+              value={destinations}
+              onChange={(e) => setDestinations(e.target.value)}
+              placeholder="Hotels / stops (comma-separated, e.g. Hotel B, Resort C, Camp D)"
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs"
+            />
+            <label className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
+              <input type="checkbox" checked={autoCheckpoints} onChange={(e) => setAutoCheckpoints(e.target.checked)} />
+              Auto-create repack checkpoints for home &amp; each hotel/stop
+            </label>
+          </>
+        )}
         <div className="grid grid-cols-2 gap-2">
-          <input type="date" value={startAt} onChange={(e) => setStartAt(e.target.value)} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs" />
-          <input type="date" value={returnAt} onChange={(e) => setReturnAt(e.target.value)} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs" />
+          <div>
+            <label className="block text-[11px] text-[var(--text-muted)] mb-1">Start date</label>
+            <input type="date" value={startAt} onChange={(e) => setStartAt(e.target.value)} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs" />
+          </div>
+          <div>
+            <label className="block text-[11px] text-[var(--text-muted)] mb-1">Return date</label>
+            <input type="date" value={returnAt} onChange={(e) => setReturnAt(e.target.value)} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs" />
+          </div>
         </div>
+        <div className="grid grid-cols-3 gap-2">
+          <select value={status} onChange={(e) => setStatus(e.target.value)} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2 text-xs">
+            {['planning', 'upcoming', 'ongoing', 'completed'].map((s) => <option key={s} value={s}>{s.toUpperCase()}</option>)}
+          </select>
+          <input value={currency} onChange={(e) => setCurrency(e.target.value.toUpperCase())} placeholder="Currency" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2 text-xs" />
+          <input type="number" step="any" value={budget} onChange={(e) => setBudget(e.target.value)} placeholder="Budget" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2 text-xs" />
+        </div>
+        <label className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
+          <input type="checkbox" checked={expenseTrackingEnabled} onChange={(e) => setExpenseTrackingEnabled(e.target.checked)} />
+          Enable expense tracking
+        </label>
+        <textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Trip notes (optional)" className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2.5 text-xs" />
         <div className="flex justify-end gap-2 pt-2">
           <button type="button" onClick={onClose} className="px-3 py-1.5 text-xs rounded-lg border border-[var(--border-subtle)]">Cancel</button>
-          <button type="submit" className="px-4 py-1.5 text-xs rounded-lg bg-sky-500 text-slate-950 font-semibold">Create</button>
+          <button type="submit" className="px-4 py-1.5 text-xs rounded-lg bg-sky-500 text-slate-950 font-semibold">{existing ? 'Save Changes' : 'Create'}</button>
         </div>
       </form>
     </div>

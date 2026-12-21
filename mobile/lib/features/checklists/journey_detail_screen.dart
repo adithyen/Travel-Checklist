@@ -9,6 +9,7 @@ import '../../core/constants/app_constants.dart';
 import '../../core/domain/inventory_math.dart';
 import '../../data/local/database.dart';
 import '../checkpoints/checkpoints_sheet.dart';
+import '../journeys/journeys_screen.dart';
 import '../luggage/luggage_sheet.dart';
 import '../modules/journey_modules_sheets.dart';
 import 'bulk_paste_dialog.dart';
@@ -134,6 +135,16 @@ class _JourneyDetailScreenState extends ConsumerState<JourneyDetailScreen> {
                               ]
                             : [
                                 IconButton(
+                                  tooltip: 'Edit Trip & Dates',
+                                  icon: const Icon(Icons.edit_outlined),
+                                  onPressed: () => showModalBottomSheet(
+                                    context: context,
+                                    isScrollControlled: true,
+                                    useSafeArea: true,
+                                    builder: (_) => JourneyEditorSheet(existing: journey),
+                                  ),
+                                ),
+                                IconButton(
                                   tooltip: 'Templates',
                                   icon: const Icon(Icons.library_add_check_outlined),
                                   onPressed: () => showModalBottomSheet(
@@ -146,6 +157,7 @@ class _JourneyDetailScreenState extends ConsumerState<JourneyDetailScreen> {
                                 PopupMenuButton<String>(
                                   onSelected: (val) => _handleMenuAction(context, val, journey, allItems),
                                   itemBuilder: (_) => [
+                                    const PopupMenuItem(value: 'edit_trip', child: Text('Edit Trip Dates & Details')),
                                     const PopupMenuItem(value: 'smart', child: Text('Smart Packing Suggestions')),
                                     const PopupMenuItem(value: 'bulk_paste', child: Text('Bulk Paste Items')),
                                     const PopupMenuItem(value: 'library_pick', child: Text('Add from Item Library')),
@@ -1372,6 +1384,13 @@ class _JourneyDetailScreenState extends ConsumerState<JourneyDetailScreen> {
     final backup = ref.read(backupServiceProvider);
 
     switch (action) {
+      case 'edit_trip':
+        await showModalBottomSheet(
+          context: context,
+          isScrollControlled: true,
+          useSafeArea: true,
+          builder: (_) => JourneyEditorSheet(existing: journey),
+        );
       case 'smart':
         await showModalBottomSheet(
           context: context,

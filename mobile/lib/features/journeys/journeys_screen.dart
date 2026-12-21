@@ -1,3 +1,4 @@
+import 'package:drift/drift.dart' show Value;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
@@ -143,7 +144,7 @@ class _JourneysScreenState extends ConsumerState<JourneysScreen>
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (_) => const _JourneyEditorSheet(),
+      builder: (_) => const JourneyEditorSheet(),
     );
     if (createdId != null && context.mounted) {
       Navigator.of(context).push(
@@ -300,6 +301,17 @@ class _JourneyCard extends ConsumerWidget {
                         ),
                       ),
                       _StatusPill(status: journey.status),
+                      IconButton(
+                        tooltip: 'Edit trip dates & details',
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.edit_outlined, size: 19, color: AppColors.slate),
+                        onPressed: () => showModalBottomSheet(
+                          context: context,
+                          isScrollControlled: true,
+                          useSafeArea: true,
+                          builder: (_) => JourneyEditorSheet(existing: journey),
+                        ),
+                      ),
                     ],
                   ),
                   if (suggestedStatus != null) ...[
@@ -428,14 +440,15 @@ class _MetricTag extends StatelessWidget {
   }
 }
 
-class _JourneyEditorSheet extends ConsumerStatefulWidget {
-  const _JourneyEditorSheet();
+class JourneyEditorSheet extends ConsumerStatefulWidget {
+  const JourneyEditorSheet({super.key, this.existing});
+  final Journey? existing;
 
   @override
-  ConsumerState<_JourneyEditorSheet> createState() => _JourneyEditorSheetState();
+  ConsumerState<JourneyEditorSheet> createState() => _JourneyEditorSheetState();
 }
 
-class _JourneyEditorSheetState extends ConsumerState<_JourneyEditorSheet> {
+class _JourneyEditorSheetState extends ConsumerState<JourneyEditorSheet> {
   final _nameCtrl = TextEditingController();
   final _customTypeCtrl = TextEditingController();
   final _destCtrl = TextEditingController();
@@ -449,6 +462,23 @@ class _JourneyEditorSheetState extends ConsumerState<_JourneyEditorSheet> {
   DateTime? _returnAt = DateTime.now().add(const Duration(days: 6));
   bool _expenseEnabled = true;
   bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final e = widget.existing;
+    if (e != null) {
+      _nameCtrl.text = e.name;
+      _customTypeCtrl.text = e.customTripType ?? '';
+      _budgetCtrl.text = e.budgetAmount != null ? e.budgetAmount!.toStringAsFixed(0) : '';
+      _notesCtrl.text = e.notes ?? '';
+      _tripType = e.tripType;
+      _status = e.status;
+      _startAt = e.startAt.toLocal();
+      _returnAt = e.expectedReturnAt?.toLocal();
+      _expenseEnabled = e.expenseTrackingEnabled;
+    }
+  }
 
   @override
   void dispose() {
@@ -465,6 +495,7 @@ class _JourneyEditorSheetState extends ConsumerState<_JourneyEditorSheet> {
   Widget build(BuildContext context) {
     final settings = ref.watch(appSettingsProvider);
     final dateFmt = DateFormat('d MMM yyyy');
+    final isEditing = widget.existing != null;
 
     return Padding(
       padding: EdgeInsets.only(
@@ -481,7 +512,7 @@ class _JourneyEditorSheetState extends ConsumerState<_JourneyEditorSheet> {
             Row(
               children: [
                 Text(
-                  'Create Journey',
+                  isEditing ? 'Edit Journey Details' : 'Create Journey',
                   style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
                 ),
                 const Spacer(),
@@ -561,30 +592,41 @@ class _JourneyEditorSheetState extends ConsumerState<_JourneyEditorSheet> {
             ),
             const SizedBox(height: 12),
             DropdownButtonFormField<String>(
-              initialValue: _status,
-              decoration: const InputDecoration(labelText: 'Initial status'),
-              items: const [
-                DropdownMenuItem(value: 'planning', child: Text('Planning')),
-                DropdownMenuItem(value: 'upcoming', child: Text('Upcoming')),
-                DropdownMenuItem(value: 'ongoing', child: Text('Ongoing')),
+              initialValue: const {'planning', 'upcoming', 'ongoing', 'completed'}.contains(_status) ? _status : 'upcoming',
+              decoration: InputDecoration(labelText: isEditing ? 'Status' : 'Initial status'),
+              items: [
+                const DropdownMenuItem(value: 'planning', child: Text('Planning')),
+                const DropdownMenuItem(value: 'upcoming', child: Text('Upcoming')),
+                const DropdownMenuItem(value: 'ongoing', child: Text('Ongoing')),
+                if (isEditing) const DropdownMenuItem(value: 'completed', child: Text('Completed')),
               ],
               onChanged: (v) => setState(() => _status = v ?? 'upcoming'),
             ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _destCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Destinations (comma separated)',
-                hintText: 'e.g., Delhi, Pahalgam, Jaisalmer',
+            if (isEditing && _returnAt != null)
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  onPressed: () => setState(() => _returnAt = null),
+                  child: const Text('Clear return date', style: TextStyle(fontSize: 12)),
+                ),
               ),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _compCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Travel companions (optional, comma separated)',
+            if (!isEditing) ...[
+              const SizedBox(height: 12),
+              TextField(
+                controller: _destCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Destinations (comma separated)',
+                  hintText: 'e.g., Delhi, Pahalgam, Jaisalmer',
+                ),
               ),
-            ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _compCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Travel companions (optional, comma separated)',
+                ),
+              ),
+            ],
             const SizedBox(height: 12),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
@@ -615,21 +657,40 @@ class _JourneyEditorSheetState extends ConsumerState<_JourneyEditorSheet> {
                     : () async {
                         if (_nameCtrl.text.trim().isEmpty) return;
                         setState(() => _saving = true);
-                        final id = await ref.read(travelRepositoryProvider).createJourney(
-                              name: _nameCtrl.text,
+                        final repo = ref.read(travelRepositoryProvider);
+                        if (isEditing) {
+                          final e = widget.existing!;
+                          await repo.updateJourney(
+                            e.copyWith(
+                              name: _nameCtrl.text.trim(),
                               tripType: _tripType,
-                              customTripType: _customTypeCtrl.text,
-                              startAt: _startAt,
-                              expectedReturnAt: _returnAt,
+                              customTripType: Value(_customTypeCtrl.text.trim().isEmpty ? null : _customTypeCtrl.text.trim()),
+                              startAt: _startAt.toUtc(),
+                              expectedReturnAt: Value(_returnAt?.toUtc()),
                               status: _status,
-                              notes: _notesCtrl.text,
+                              notes: Value(_notesCtrl.text.trim().isEmpty ? null : _notesCtrl.text.trim()),
                               expenseTrackingEnabled: _expenseEnabled,
-                              budgetAmount: double.tryParse(_budgetCtrl.text.trim()),
-                              currency: settings.defaultCurrency,
-                              destinations: _destCtrl.text.split(','),
-                              companions: _compCtrl.text.split(','),
-                            );
-                        if (context.mounted) Navigator.pop(context, id);
+                              budgetAmount: Value(double.tryParse(_budgetCtrl.text.trim())),
+                            ),
+                          );
+                          if (context.mounted) Navigator.pop(context, e.id);
+                        } else {
+                          final id = await repo.createJourney(
+                                name: _nameCtrl.text,
+                                tripType: _tripType,
+                                customTripType: _customTypeCtrl.text,
+                                startAt: _startAt,
+                                expectedReturnAt: _returnAt,
+                                status: _status,
+                                notes: _notesCtrl.text,
+                                expenseTrackingEnabled: _expenseEnabled,
+                                budgetAmount: double.tryParse(_budgetCtrl.text.trim()),
+                                currency: settings.defaultCurrency,
+                                destinations: _destCtrl.text.split(','),
+                                companions: _compCtrl.text.split(','),
+                              );
+                          if (context.mounted) Navigator.pop(context, id);
+                        }
                       },
                 child: _saving
                     ? const SizedBox(
@@ -637,7 +698,7 @@ class _JourneyEditorSheetState extends ConsumerState<_JourneyEditorSheet> {
                         height: 18,
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
-                    : const Text('Create Journey'),
+                    : Text(isEditing ? 'Save Changes' : 'Create Journey'),
               ),
             ),
             const SizedBox(height: 20),
